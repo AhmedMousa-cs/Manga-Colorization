@@ -1,0 +1,15 @@
+# Core deep learning stack (preinstalled on Kaggle and Colab)
+torch>=2.0
+torchvision>=0.15
+
+# Dataset streaming and Hub upload
+datasets>=2.16
+huggingface_hub>=0.20
+
+# Imaging, plotting and notebook UI
+pillow>=10.0
+matplotlib>=3.7
+numpy>=1.24
+tqdm>=4.66
+ipywidgets>=8.1
+ipython>=8.0

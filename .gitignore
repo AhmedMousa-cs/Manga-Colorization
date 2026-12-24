@@ -1,0 +1,27 @@
+# Python / Jupyter
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+*.egg-info/
+.pytest_cache/
+
+# Environments, editor and credential files
+.venv/
+venv/
+.env
+kaggle.json
+.idea/
+.vscode/
+
+# Model checkpoints and training outputs
+checkpoints/
+outputs/
+*.pth
+*.pt
+*.ckpt
+*.zip
+*.log
+
+# Downloaded datasets
+data/
+*.parquet
