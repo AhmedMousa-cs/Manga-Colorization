@@ -26,6 +26,8 @@ panel into a colorized RGB panel:
   stream, single-image and interactive upload demos, and an optional Hugging Face Hub upload helper
   (default target: `ahmedmousa44/manga-colorizer`).
 - **GPU-ready** — designed for a Kaggle T4 (or Colab GPU) runtime.
+- **Local Studio app** — a Streamlit UI ([`app.py`](app.py)) to colorize images, train both models,
+  evaluate/compare them and browse checkpoints/results without opening a notebook.
 
 > **Baseline included:** [`autoencoder_baseline.ipynb`](autoencoder_baseline.ipynb) trains a simpler
 > Encoder–Decoder autoencoder with L1 loss only, for comparison against the full Pix2Pix pipeline.
@@ -109,6 +111,56 @@ A CUDA-capable GPU is strongly recommended; training on CPU is possible but very
 
 ---
 
+## Local Studio App (Streamlit)
+
+[`app.py`](app.py) is a local web app built on the reusable [`manga_app/`](manga_app) package.
+It uses the same architectures, losses, hyperparameters, checkpoint formats and output folders
+as the notebooks, and works with the Kaggle checkpoint directly.
+
+```bash
+pip install -r requirements-app.txt
+python -m streamlit run app.py
+```
+
+On Windows you can also double-click [`run_app.bat`](run_app.bat), which checks dependencies and
+opens the app at <http://localhost:8501>.
+
+| Tab | What it does |
+|---|---|
+| 🎨 **Colorize** | Upload a B&W (or any) image, pick a checkpoint, colorize it, compare Pix2Pix vs Autoencoder, and download the colored PNG |
+| 🚀 **Train** | Train Pix2Pix (Stage 1 + Stage 2) or the Autoencoder baseline, with live loss charts, progress bars, sample grids and checkpoints |
+| 📊 **Evaluate & Compare** | Compute L1 loss and PSNR on a separate stream of panels, compare both models, view sample grids and save a JSON report |
+| 📁 **Results & Checkpoints** | List discovered checkpoints and browse saved result grids, loss plots and inference outputs |
+
+**Using the Kaggle checkpoint.** Checkpoints are discovered automatically from
+`checkpoints/` (Pix2Pix / pretraining) and `checkpoints_autoencoder/` (Autoencoder). Put the file
+downloaded from the Kaggle run at `checkpoints/manga_colorizer_pix2pix_final.pth` (a manual path
+can also be typed in the checkpoint selector). Checkpoints and outputs are git-ignored and are not
+committed to the repository.
+
+**Quick test vs Full training.** The app defaults to a **Quick test** preset so everything can be
+verified on a CPU in seconds:
+
+| | Quick test | Full (notebook settings) |
+|---|---|---|
+| **Pix2Pix** | 1 pretrain + 1 GAN epoch, batch 2, cache 8, 1 batch/epoch, VGG disabled | 5 pretrain + 10 GAN epochs, batch 16, cache 1000, all batches, `VGG_WEIGHT=0.05` |
+| **Autoencoder** | 2 epochs, batch 4, cache 16, 2 batches/epoch | 10 epochs, batch 16, cache 1000, all batches |
+| **Evaluation** | 16 images, batch 8, 2 batches | 200 images, batch 16, up to 20 batches |
+| **Data source** | Hugging Face **rows API** (small JSON pages + images, ready in seconds) | Classic `datasets` **streaming** (same as notebooks; waits for a ~500 MB parquet shard) |
+
+- Quick test is a pipeline smoke test, **not** a quality run — use Full training on a GPU for real
+  results. The source selector lets you mix presets (for example, Full settings with the rows API).
+- Full Pix2Pix training downloads the pretrained VGG19 weights on first use (handled by `torchvision`).
+- Before a new run overwrites `manga_colorizer_pix2pix_final.pth` or `autoencoder_final.pth`, the app
+  copies the existing file to `checkpoints/_backups/` or `checkpoints_autoencoder/_backups/`
+  (backups are hidden from the checkpoint lists but can be loaded via the manual path field).
+- App outputs go to `outputs/app/inference/`, `outputs/app/eval/` and `outputs/app/train/`; the
+  gallery also shows `outputs/visualizations/`, `outputs/loss_plots/` and the Autoencoder output folders.
+- The app works without a GPU. Inference takes under a second per 256×256 image on CPU; full
+  training is intended for a CUDA GPU (Kaggle T4 / Colab) or Apple MPS.
+
+---
+
 ## Notebook Walkthrough
 
 | Section | What it does |
@@ -144,10 +196,20 @@ Increase the epoch counts and `CACHE_SIZE` for longer runs if GPU time allows.
 
 ```text
 .
-├── manga_colorization.ipynb   # Full Pix2Pix training + evaluation + inference notebook
-├── autoencoder_baseline.ipynb # L1-only Encoder–Decoder autoencoder baseline
-├── requirements.txt           # Python dependencies
-├── .gitignore                 # Ignores checkpoints, outputs, caches and secrets
+├── app.py                      # Local Streamlit Studio app (colorize / train / evaluate / results)
+├── manga_app/                  # Reusable app package
+│   ├── config.py               # Paths, defaults, device selection
+│   ├── models.py               # UNet, PatchGAN, Autoencoder
+│   ├── data.py                 # Streaming dataset, rows API source, RAM cache, DataLoader
+│   ├── training.py             # Losses, train/eval loops, checkpoint save/load/backup
+│   ├── imaging.py              # PIL/tensor helpers, inference, sample grids, loss plots
+│   └── inference.py            # Checkpoint loading for colorization
+├── run_app.bat                 # Windows launcher for the Streamlit app
+├── requirements.txt            # Core notebook/app dependencies
+├── requirements-app.txt        # Core requirements + Streamlit
+├── manga_colorization.ipynb    # Full Pix2Pix training + evaluation + inference notebook
+├── autoencoder_baseline.ipynb  # L1-only Encoder–Decoder autoencoder baseline
+├── .gitignore                  # Ignores checkpoints, outputs, caches and secrets
 └── README.md
 ```
 

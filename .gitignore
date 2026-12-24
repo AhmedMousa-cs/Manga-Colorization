@@ -15,7 +15,9 @@ kaggle.json
 
 # Model checkpoints and training outputs
 checkpoints/
+checkpoints_autoencoder/
 outputs/
+outputs_autoencoder/
 *.pth
 *.pt
 *.ckpt

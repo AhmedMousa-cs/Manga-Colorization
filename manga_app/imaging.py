@@ -1,0 +1,154 @@
+"""Image/tensor conversion, inference and visualisation helpers.
+
+These helpers intentionally avoid torchvision transforms so inference and the
+autoencoder baseline work with just torch, numpy and Pillow installed.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import torch
+from PIL import Image
+
+_RESAMPLING = getattr(Image, "Resampling", Image)
+BICUBIC = _RESAMPLING.BICUBIC
+
+
+def pil_to_tensor(image: Image.Image) -> torch.Tensor:
+    """Convert a PIL image to a float32 CHW tensor in [-1, 1]."""
+    array = np.asarray(image.convert("RGB"), dtype=np.float32)
+    array = np.ascontiguousarray(array / 127.5 - 1.0)
+    return torch.from_numpy(array).permute(2, 0, 1)
+
+
+def tensor_to_pil(tensor: torch.Tensor, minus_one_to_one: bool = True) -> Image.Image:
+    """Convert a CHW tensor to a PIL RGB image.
+
+    Use ``minus_one_to_one=True`` for model outputs in [-1, 1] and ``False``
+    for tensors already in [0, 1].
+    """
+    t = tensor.detach().cpu().float()
+    if minus_one_to_one:
+        t = torch.clamp(t, -1.0, 1.0) * 0.5 + 0.5
+    else:
+        t = torch.clamp(t, 0.0, 1.0)
+    array = (t.permute(1, 2, 0).numpy() * 255.0).round().clip(0, 255).astype(np.uint8)
+    return Image.fromarray(array, mode="RGB")
+
+
+def resize_pair(image: Image.Image, image_size: int = 256) -> Image.Image:
+    return image.resize((image_size, image_size), resample=BICUBIC)
+
+
+def save_pil(image: Image.Image, path: Path) -> Path:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image.save(path)
+    return path
+
+
+def colorize_pil(
+    image: Image.Image,
+    model: torch.nn.Module,
+    device: torch.device,
+    image_size: int = 256,
+) -> tuple[Image.Image, Image.Image]:
+    """Colorize one image.
+
+    Returns ``(input_preview, colorized_output)`` as PIL images at the original
+    resolution. The input is converted to grayscale, resized to
+    ``image_size x image_size`` for the model, then the output is resized back.
+    """
+    rgb = image.convert("RGB")
+    original_size = rgb.size
+
+    gray_resized = resize_pair(rgb, image_size).convert("L").convert("RGB")
+    input_tensor = pil_to_tensor(gray_resized).unsqueeze(0).to(device)
+
+    model.eval()
+    with torch.no_grad():
+        output_tensor = model(input_tensor).squeeze(0).detach().cpu()
+
+    output_image = tensor_to_pil(output_tensor, minus_one_to_one=True)
+    if output_image.size != original_size:
+        output_image = output_image.resize(original_size, resample=BICUBIC)
+
+    input_preview = rgb.convert("L").convert("RGB")
+    return input_preview, output_image
+
+
+def make_sample_grid(
+    model: torch.nn.Module,
+    bw_batch: torch.Tensor,
+    color_batch: torch.Tensor,
+    device: torch.device,
+    max_items: int = 3,
+    gap: int = 6,
+) -> Image.Image:
+    """Build a 3-row grid: B&W input / model output / ground truth."""
+    n = min(int(max_items), int(bw_batch.shape[0]))
+    if n <= 0:
+        raise ValueError("Empty batch; cannot build a sample grid.")
+
+    bw = bw_batch[:n].detach().cpu()
+    target = color_batch[:n].detach().cpu()
+
+    model.eval()
+    with torch.no_grad():
+        outputs = model(bw_batch[:n].to(device)).detach().cpu()
+
+    tiles = [[tensor_to_pil(bw[i]) for i in range(n)],
+             [tensor_to_pil(outputs[i]) for i in range(n)],
+             [tensor_to_pil(target[i]) for i in range(n)]]
+
+    size = tiles[0][0].size[0]
+    width = n * size + (n - 1) * gap
+    height = 3 * size + 2 * gap
+    grid = Image.new("RGB", (width, height), color=(255, 255, 255))
+    for row_idx, row in enumerate(tiles):
+        y = row_idx * (size + gap)
+        for col_idx, tile in enumerate(row):
+            x = col_idx * (size + gap)
+            if tile.size != (size, size):
+                tile = tile.resize((size, size), resample=BICUBIC)
+            grid.paste(tile, (x, y))
+    return grid
+
+
+def save_history_plot(history: dict, path: Path) -> Path | None:
+    """Save a simple loss-curve PNG if matplotlib is available."""
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except Exception:
+        return None
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    keys = [k for k in ("g_total", "g_l1", "g_gan", "d") if k in history and history[k]]
+    if not keys:
+        return None
+
+    fig, axes = plt.subplots(1, len(keys), figsize=(5 * len(keys), 4), squeeze=False)
+    axes = axes[0]
+    titles = {
+        "g_total": "Generator Total Loss",
+        "g_l1": "Generator L1 Loss",
+        "g_gan": "Generator GAN Loss",
+        "d": "Discriminator Loss",
+    }
+    for ax, key in zip(axes, keys):
+        values = history[key]
+        ax.plot(range(1, len(values) + 1), values, marker="o", linewidth=2)
+        ax.set_title(titles.get(key, key))
+        ax.set_xlabel("Epoch")
+        ax.set_ylabel("Loss")
+        ax.grid(True, alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(path, dpi=140, bbox_inches="tight")
+    plt.close(fig)
+    return path

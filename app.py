@@ -1,0 +1,1174 @@
+"""Manga Colorization Studio — local Streamlit app.
+
+Run with:
+    streamlit run app.py
+or double-click run_app.bat on Windows.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+import time
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import streamlit as st
+from PIL import Image
+
+from manga_app.config import (
+    APP_EVAL_DIR,
+    APP_INFERENCE_DIR,
+    APP_TRAIN_DIR,
+    AUTOENCODER_CHECKPOINT_DIR,
+    AUTOENCODER_EPOCHS,
+    AUTOENCODER_OUTPUT_DIR,
+    CHECKPOINT_DIR,
+    DEFAULT_BATCH_SIZE,
+    DEFAULT_CACHE_SIZE,
+    DEFAULT_EVAL_BATCHES,
+    DEFAULT_EVAL_CACHE_SIZE,
+    DEFAULT_SEED,
+    DEFAULT_EVAL_SEED,
+    GAN_EPOCHS,
+    HF_DATASET,
+    IMAGE_SIZE,
+    LAMBDA_GAN,
+    LAMBDA_PIXEL,
+    LR_AE,
+    LR_D,
+    LR_G,
+    OUTPUT_DIR,
+    PRETRAIN_EPOCHS,
+    PROJECT_ROOT,
+    VGG_WEIGHT,
+    device_label,
+    ensure_directories,
+    get_device,
+)
+from manga_app.data import build_dataset, make_loader
+from manga_app.imaging import (
+    colorize_pil,
+    make_sample_grid,
+    save_history_plot,
+    save_pil,
+)
+from manga_app.inference import load_model_for_inference, model_summary
+from manga_app.models import Autoencoder, PatchGANDiscriminator, UNet, count_parameters
+from manga_app.training import (
+    VGGPerceptualLoss,
+    backup_checkpoint,
+    checkpoints_for_kind,
+    evaluate,
+    list_checkpoints,
+    save_autoencoder_checkpoint,
+    save_pix2pix_checkpoint,
+    save_pretrain_checkpoint,
+    train_autoencoder_epoch,
+    train_gan_epoch,
+    train_pretrain_epoch,
+)
+
+st.set_page_config(page_title="Manga Colorization Studio", page_icon="🎨", layout="wide")
+ensure_directories()
+
+SOURCE_ROWS_API = "HF rows API (سريع)"
+SOURCE_STREAMING = "HF streaming (زي النوتبوك)"
+DATA_SOURCE_OPTIONS = [SOURCE_ROWS_API, SOURCE_STREAMING]
+SOURCE_HELP = (
+    "rows API بيجيب صفحات JSON صغيرة + الصور مباشرة من Hugging Face datasets-server "
+    "فبيكون جاهز في ثواني. streaming هو نفس `load_dataset(..., streaming=True)` اللي في "
+    "النوتبوك، بس أول عينة بتستنى تنزيل أول parquet shard (حوالي 500 MB)."
+)
+
+
+def _source_key(label: str) -> str:
+    return "rows_api" if label == SOURCE_ROWS_API else "streaming"
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+def _rel(path) -> str:
+    try:
+        return str(Path(path).relative_to(PROJECT_ROOT))
+    except Exception:
+        return str(path)
+
+
+def _image_bytes(image: Image.Image) -> bytes:
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _load_uploaded_image(uploaded) -> Image.Image:
+    image = Image.open(uploaded)
+    image.load()
+    return image.convert("RGB")
+
+
+def _write_json(path: Path, payload: dict) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    return path
+
+
+def _has_module(name: str) -> bool:
+    return importlib.util.find_spec(name) is not None
+
+
+def _choose_checkpoint(kind: str, label: str, key: str):
+    """Checkpoint selector: dropdown of project checkpoints + optional manual path."""
+    entries = checkpoints_for_kind(kind)
+    chosen = None
+    if entries:
+        labels = [
+            f"{item['rel_path']}  ({item['size_mb']:.1f} MB · {item['modified_str']})"
+            for item in entries
+        ]
+        choice = st.selectbox(label, labels, key=key)
+        if choice:
+            chosen = entries[labels.index(choice)]["path"]
+    else:
+        target = CHECKPOINT_DIR if kind == "pix2pix" else AUTOENCODER_CHECKPOINT_DIR
+        st.caption(f"مفيش checkpoint لسه. شغّل التدريب أولًا أو حط ملف `.pth` في `{target}`.")
+
+    with st.expander("أو حدد مسار checkpoint يدويًا", expanded=not entries):
+        default_dir = CHECKPOINT_DIR if kind == "pix2pix" else AUTOENCODER_CHECKPOINT_DIR
+        manual = st.text_input(
+            "مسار ملف الـ checkpoint",
+            value="",
+            key=f"{key}_manual",
+            placeholder=str(default_dir / "model.pth"),
+        )
+        if manual.strip():
+            chosen = Path(manual.strip().strip('"'))
+    return chosen
+
+
+def _show_checkpoint_selector_missing():
+    st.info("اختار checkpoint صالح أولًا (أو درّب موديل من تبويب 🚀 تدريب).")
+
+
+# ---------------------------------------------------------------------------
+# Sidebar status
+# ---------------------------------------------------------------------------
+
+device = get_device()
+
+with st.sidebar:
+    st.header("⚙️ حالة النظام")
+    st.write(f"**Device:** {device_label(device)}")
+    st.write(f"**PyTorch:** `{torch.__version__}`")
+    st.write("**المكتبات:**")
+    for module, label in (
+        ("streamlit", "Streamlit"),
+        ("PIL", "Pillow"),
+        ("datasets", "datasets (تدريب/تقييم)"),
+        ("torchvision", "torchvision (VGG19)"),
+        ("huggingface_hub", "huggingface_hub"),
+    ):
+        icon = "✅" if _has_module(module) else "❌"
+        st.write(f"{icon} {label}")
+
+    if device.type == "cpu":
+        st.warning(
+            "مفيش GPU على الجهاز ده. التدريب الكامل على CPU بطيء جدًا — "
+            "استخدم **Quick test** أو `max_batches` صغير، أو شغّل التدريب على Kaggle/Colab GPU."
+        )
+
+    st.divider()
+    st.caption("Dataset: [MichaelP84/manga-colorization-dataset]"
+               "(https://huggingface.co/datasets/MichaelP84/manga-colorization-dataset)")
+    st.caption("الصور والـ checkpoints بتتحفظ جوه فولدر المشروع.")
+    quick_ckpts = len(list_checkpoints())
+    st.caption(f"Checkpoints متاحة: **{quick_ckpts}**")
+
+
+# ---------------------------------------------------------------------------
+# Training runner (used by the Train tab)
+# ---------------------------------------------------------------------------
+
+def _run_training(model_kind: str, cfg: dict) -> None:
+    device_now = get_device()
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    max_batches = cfg["max_batches"] or None
+
+    if cfg["cache_size"] < cfg["batch_size"]:
+        st.error("`CACHE_SIZE` لازم يكون أكبر من أو يساوي `BATCH_SIZE`.")
+        return
+    if device_now.type == "cpu":
+        st.warning("التدريب شغال على CPU — ممكن ياخد وقت طويل. الأفضل Quick test أو GPU.")
+
+    source_label = SOURCE_ROWS_API if cfg.get("source") == "rows_api" else SOURCE_STREAMING
+    st.info(
+        f"Dataset: `{cfg['dataset']}` · Source: **{source_label}** · "
+        f"Device: **{device_label(device_now)}** · "
+        f"Image size: {cfg['image_size']} · Cache: {cfg['cache_size']}"
+    )
+
+    cache_progress = st.progress(0.0, text="تجهيز الكاش من الداتاست...")
+    last_cache = {"filled": -1, "target": cfg["cache_size"]}
+
+    def on_cache(filled, target, skipped):
+        last_cache["filled"] = filled
+        last_cache["target"] = target
+        note = f" — تم تخطي {skipped}" if skipped else ""
+        cache_progress.progress(
+            min(1.0, filled / max(target, 1)),
+            text=f"تجهيز الكاش: {filled}/{target}{note}",
+        )
+
+    try:
+        dataset = build_dataset(
+            dataset_name=cfg["dataset"],
+            image_size=cfg["image_size"],
+            cache_size=cfg["cache_size"],
+            seed=cfg["seed"],
+            progress_callback=on_cache,
+            source=cfg.get("source", "streaming"),
+        )
+    except Exception as exc:
+        cache_progress.empty()
+        st.error(f"فشل تجهيز الداتاست: {type(exc).__name__}: {exc}")
+        st.code("pip install -r requirements-app.txt")
+        return
+
+    cache_progress.progress(1.0, text=f"✅ الكاش جاهز: {len(dataset)} صورة")
+    if len(dataset) < 2:
+        st.error("الكاش فيه أقل من صورتين — زوّد `CACHE_SIZE`.")
+        return
+
+    train_loader = make_loader(dataset, batch_size=cfg["batch_size"], shuffle=True, device=device_now)
+    if len(train_loader) == 0:
+        st.error("مفيش batches كفاية للتدريب — زوّد `CACHE_SIZE` أو قلل `BATCH_SIZE`.")
+        return
+
+    sample_bw, sample_color = next(iter(train_loader))
+    sample_bw = sample_bw[:3].detach().cpu()
+    sample_color = sample_color[:3].detach().cpu()
+
+    st.success(f"الداتاست جاهزة: {len(dataset)} صورة · {len(train_loader)} batch/epoch.")
+
+    # Preserve an existing final checkpoint (e.g. the real Kaggle one) before
+    # a new run overwrites the standard filename.
+    final_target = (
+        CHECKPOINT_DIR / "manga_colorizer_pix2pix_final.pth"
+        if model_kind == "pix2pix"
+        else AUTOENCODER_CHECKPOINT_DIR / "autoencoder_final.pth"
+    )
+    try:
+        backup_path = backup_checkpoint(final_target, ts)
+    except Exception as exc:
+        st.error(f"مش قادر أعمل نسخة احتياطية من الـ checkpoint الحالي: {type(exc).__name__}: {exc}")
+        return
+
+    epoch_progress = st.progress(0.0, text="في انتظار بدء التدريب...")
+    batch_progress = st.progress(0.0, text="Batch 0/0")
+    chart_placeholder = st.empty()
+    sample_placeholder = st.empty()
+    log_placeholder = st.empty()
+    logs: list[str] = []
+
+    def show_logs():
+        log_placeholder.code("\n".join(logs[-16:]))
+
+    def refresh_cache(label: str):
+        if not cfg["refresh_cache"]:
+            return
+        cache_progress.progress(0.0, text=f"تحديث الكاش بعد {label}...")
+        last_cache["filled"] = -1
+        dataset.fill_cache(verbose=False)
+        cache_progress.progress(1.0, text=f"✅ تم تحديث الكاش: {len(dataset)} صورة")
+
+    def update_sample(model, caption: str, path: Path):
+        grid = make_sample_grid(
+            model,
+            sample_bw,
+            sample_color,
+            device_now,
+            max_items=min(3, int(sample_bw.shape[0])),
+        )
+        save_pil(grid, path)
+        sample_placeholder.image(grid, caption=caption, width="stretch")
+
+    try:
+        if model_kind == "autoencoder":
+            model = Autoencoder().to(device_now)
+            optimizer = torch.optim.Adam(model.parameters(), lr=cfg["lr"])
+            criterion = nn.L1Loss()
+            train_losses: list[float] = []
+            epochs = int(cfg["epochs"])
+
+            logs.append(f"Model: Autoencoder | {count_parameters(model):,} parameters")
+            logs.append(f"Epochs: {epochs} | LR: {cfg['lr']} | Max batches: {max_batches or 'all'}")
+            if backup_path:
+                logs.append(f"Backup of previous final checkpoint: {_rel(backup_path)}")
+            show_logs()
+
+            for epoch in range(epochs):
+                epoch_progress.progress(
+                    epoch / epochs,
+                    text=f"Epoch {epoch + 1}/{epochs} — Autoencoder training",
+                )
+                batch_progress.progress(0.0, text="Batch 0/0")
+
+                def on_batch(batch_idx, total, info):
+                    batch_progress.progress(
+                        min(1.0, batch_idx / max(total, 1)),
+                        text=f"Batch {batch_idx}/{total} — L1: {info['loss']:.4f}",
+                    )
+
+                loss = train_autoencoder_epoch(
+                    model,
+                    train_loader,
+                    optimizer,
+                    criterion,
+                    device_now,
+                    max_batches=max_batches,
+                    on_batch=on_batch,
+                )
+                train_losses.append(loss)
+                logs.append(f"Epoch {epoch + 1}/{epochs} — L1 loss: {loss:.4f}")
+
+                if (epoch + 1) % 2 == 0:
+                    ckpt_path = save_autoencoder_checkpoint(
+                        AUTOENCODER_CHECKPOINT_DIR / f"autoencoder_epoch_{epoch + 1}.pth",
+                        model,
+                        optimizer,
+                        epoch=epoch + 1,
+                        loss=loss,
+                        config=cfg,
+                    )
+                    logs.append(f"Checkpoint saved: {_rel(ckpt_path)}")
+
+                show_logs()
+                chart_placeholder.line_chart({"L1 loss": train_losses})
+                update_sample(
+                    model,
+                    f"Epoch {epoch + 1} — B&W input / Autoencoder output / Ground truth",
+                    APP_TRAIN_DIR / f"autoencoder_epoch_{epoch + 1:02d}.png",
+                )
+                epoch_progress.progress(
+                    (epoch + 1) / epochs,
+                    text=f"Epoch {epoch + 1}/{epochs} done",
+                )
+                if epoch < epochs - 1:
+                    refresh_cache(f"epoch {epoch + 1}")
+
+            final_path = save_autoencoder_checkpoint(
+                AUTOENCODER_CHECKPOINT_DIR / "autoencoder_final.pth",
+                model,
+                optimizer,
+                epoch=epochs,
+                loss=train_losses[-1] if train_losses else None,
+                config=cfg,
+            )
+            logs.append(f"Final checkpoint: {_rel(final_path)}")
+            show_logs()
+            history_path = _write_json(
+                APP_TRAIN_DIR / f"autoencoder_history_{ts}.json",
+                {
+                    "model_type": "Autoencoder",
+                    "date": ts,
+                    "config": cfg,
+                    "train_loss": train_losses,
+                    "checkpoint": _rel(final_path),
+                },
+            )
+            backup_note = f"\n\n🗂️ Backup: `{_rel(backup_path)}`" if backup_path else ""
+            st.success(
+                f"تم تدريب Autoencoder ✅\n\n"
+                f"Checkpoint: `{_rel(final_path)}` · History: `{_rel(history_path)}`"
+                f"{backup_note}"
+            )
+
+        else:  # Pix2Pix
+            if float(cfg["vgg_weight"]) > 0:
+                logs.append("تجهيز VGG19 perceptual loss (أول مرة ممكن ينزّل الأوزان)...")
+                show_logs()
+                perceptual = VGGPerceptualLoss(device_now)
+            else:
+                perceptual = None
+                logs.append("VGG_WEIGHT = 0 → Stage 1 من غير VGG19 (L1 فقط).")
+                show_logs()
+            generator = UNet().to(device_now)
+            discriminator = PatchGANDiscriminator(in_channels=6).to(device_now)
+            optimizer_G = torch.optim.Adam(generator.parameters(), lr=cfg["lr_g"], betas=(0.5, 0.999))
+            optimizer_D = torch.optim.Adam(discriminator.parameters(), lr=cfg["lr_d"], betas=(0.5, 0.999))
+            criterion_pixel = nn.L1Loss()
+            criterion_GAN = nn.MSELoss()
+
+            pretrain_epochs = int(cfg["pretrain_epochs"])
+            gan_epochs = int(cfg["gan_epochs"])
+            total_epochs = max(1, pretrain_epochs + gan_epochs)
+            done_epochs = 0
+
+            logs.append(
+                f"UNet: {count_parameters(generator):,} params | "
+                f"PatchGAN: {count_parameters(discriminator):,} params"
+            )
+            logs.append(
+                f"Stage 1: {pretrain_epochs} epochs | Stage 2: {gan_epochs} epochs | "
+                f"Max batches: {max_batches or 'all'}"
+            )
+            show_logs()
+
+            pretrain_losses: list[float] = []
+            pretrain_details: list[dict] = []
+            if pretrain_epochs > 0:
+                logs.append("🚀 Stage 1 — Generator pretraining (L1 + VGG19)")
+                show_logs()
+                for epoch in range(pretrain_epochs):
+                    epoch_progress.progress(
+                        done_epochs / total_epochs,
+                        text=f"Stage 1 — Epoch {epoch + 1}/{pretrain_epochs}",
+                    )
+                    batch_progress.progress(0.0, text="Batch 0/0")
+
+                    def on_batch(batch_idx, total, info):
+                        batch_progress.progress(
+                            min(1.0, batch_idx / max(total, 1)),
+                            text=(
+                                f"Batch {batch_idx}/{total} — total: {info['total']:.4f} · "
+                                f"L1: {info['l1']:.4f} · VGG: {info['vgg']:.4f}"
+                            ),
+                        )
+
+                    result = train_pretrain_epoch(
+                        generator,
+                        train_loader,
+                        optimizer_G,
+                        criterion_pixel,
+                        perceptual,
+                        device_now,
+                        vgg_weight=cfg["vgg_weight"],
+                        max_batches=max_batches,
+                        on_batch=on_batch,
+                    )
+                    pretrain_losses.append(result["total"])
+                    pretrain_details.append(result)
+                    logs.append(
+                        f"[Stage 1] Epoch {epoch + 1}/{pretrain_epochs} — "
+                        f"total: {result['total']:.4f} | L1: {result['l1']:.4f} | VGG: {result['vgg']:.4f}"
+                    )
+
+                    if (epoch + 1) % 2 == 0:
+                        ckpt_path = save_pretrain_checkpoint(
+                            CHECKPOINT_DIR / f"pretrain_epoch_{epoch + 1}.pth",
+                            generator,
+                            optimizer_G,
+                            epoch=epoch + 1,
+                            loss=result["total"],
+                            config=cfg,
+                        )
+                        logs.append(f"Checkpoint saved: {_rel(ckpt_path)}")
+
+                    show_logs()
+                    chart_placeholder.line_chart({"Pretrain total loss": pretrain_losses})
+                    update_sample(
+                        generator,
+                        f"Stage 1 epoch {epoch + 1} — B&W / Pix2Pix output / Ground truth",
+                        APP_TRAIN_DIR / f"pretrain_epoch_{epoch + 1:02d}.png",
+                    )
+                    done_epochs += 1
+                    epoch_progress.progress(
+                        done_epochs / total_epochs,
+                        text=f"Stage 1 epoch {epoch + 1}/{pretrain_epochs} done",
+                    )
+                    if done_epochs < total_epochs:
+                        refresh_cache(f"Stage 1 epoch {epoch + 1}")
+
+            pretrain_ckpt = save_pretrain_checkpoint(
+                CHECKPOINT_DIR / "pretrained_generator.pth",
+                generator,
+                optimizer_G,
+                epoch=pretrain_epochs,
+                loss=pretrain_losses[-1] if pretrain_losses else None,
+                config=cfg,
+            )
+            logs.append(f"Stage 1 checkpoint: {_rel(pretrain_ckpt)}")
+            show_logs()
+
+            history = {"g_gan": [], "g_l1": [], "g_total": [], "d": []}
+            if gan_epochs > 0:
+                logs.append("🚀 Stage 2 — Pix2Pix GAN fine-tuning")
+                show_logs()
+                for epoch in range(gan_epochs):
+                    epoch_progress.progress(
+                        done_epochs / total_epochs,
+                        text=f"Stage 2 — Epoch {epoch + 1}/{gan_epochs}",
+                    )
+                    batch_progress.progress(0.0, text="Batch 0/0")
+
+                    def on_gan_batch(batch_idx, total, info):
+                        batch_progress.progress(
+                            min(1.0, batch_idx / max(total, 1)),
+                            text=(
+                                f"Batch {batch_idx}/{total} — G_GAN: {info['g_gan']:.4f} · "
+                                f"G_L1: {info['g_l1']:.4f} · D: {info['d']:.4f}"
+                            ),
+                        )
+
+                    losses = train_gan_epoch(
+                        generator,
+                        discriminator,
+                        train_loader,
+                        device_now,
+                        optimizer_G,
+                        optimizer_D,
+                        criterion_GAN,
+                        criterion_pixel,
+                        lambda_pixel=cfg["lambda_pixel"],
+                        lambda_gan=cfg["lambda_gan"],
+                        max_batches=max_batches,
+                        on_batch=on_gan_batch,
+                    )
+                    for key in history:
+                        history[key].append(losses[key])
+
+                    logs.append(
+                        f"[Stage 2] Epoch {epoch + 1}/{gan_epochs} — "
+                        f"G_GAN: {losses['g_gan']:.4f} | G_L1: {losses['g_l1']:.4f} | "
+                        f"G_Total: {losses['g_total']:.4f} | D: {losses['d']:.4f}"
+                    )
+
+                    if (epoch + 1) % 2 == 0:
+                        ckpt_path = save_pix2pix_checkpoint(
+                            CHECKPOINT_DIR / f"pix2pix_epoch_{epoch + 1}.pth",
+                            generator,
+                            discriminator,
+                            optimizer_G,
+                            optimizer_D,
+                            epoch=epoch + 1,
+                            history=history,
+                            config=cfg,
+                        )
+                        logs.append(f"Checkpoint saved: {_rel(ckpt_path)}")
+
+                    show_logs()
+                    chart_placeholder.line_chart(history)
+                    save_history_plot(history, OUTPUT_DIR / "loss_plots" / "loss_plot_final.png")
+                    update_sample(
+                        generator,
+                        f"Stage 2 epoch {epoch + 1} — B&W / Pix2Pix output / Ground truth",
+                        APP_TRAIN_DIR / f"pix2pix_epoch_{epoch + 1:02d}.png",
+                    )
+                    done_epochs += 1
+                    epoch_progress.progress(
+                        done_epochs / total_epochs,
+                        text=f"Stage 2 epoch {epoch + 1}/{gan_epochs} done",
+                    )
+                    if done_epochs < total_epochs:
+                        refresh_cache(f"Stage 2 epoch {epoch + 1}")
+
+            final_path = save_pix2pix_checkpoint(
+                CHECKPOINT_DIR / "manga_colorizer_pix2pix_final.pth",
+                generator,
+                discriminator,
+                optimizer_G,
+                optimizer_D,
+                epoch=gan_epochs,
+                history=history,
+                config=cfg,
+            )
+            logs.append(f"Final checkpoint: {_rel(final_path)}")
+            show_logs()
+            history_path = _write_json(
+                APP_TRAIN_DIR / f"pix2pix_history_{ts}.json",
+                {
+                    "model_type": "Pix2Pix_GAN",
+                    "date": ts,
+                    "config": cfg,
+                    "pretrain_loss": pretrain_losses,
+                    "pretrain_details": pretrain_details,
+                    "gan_history": history,
+                    "checkpoint": _rel(final_path),
+                },
+            )
+            backup_note = f"\n\n🗂️ Backup: `{_rel(backup_path)}`" if backup_path else ""
+            st.success(
+                f"تم تدريب Pix2Pix ✅\n\n"
+                f"Checkpoint: `{_rel(final_path)}` · History: `{_rel(history_path)}`"
+                f"{backup_note}"
+            )
+    except Exception as exc:
+        st.error(f"حصل خطأ أثناء التدريب: {type(exc).__name__}: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Tabs
+# ---------------------------------------------------------------------------
+
+st.title("🎨 Manga Colorization Studio")
+st.caption(
+    "لوّن صفحات المانجا، درّب Pix2Pix أو Autoencoder Baseline، قيّم النتايج وقارن الموديلين — "
+    "كله من مكان واحد من غير ما تفتح النوتبوكس."
+)
+
+tab_color, tab_train, tab_eval, tab_results = st.tabs(
+    ["🎨 تلوين صورة", "🚀 تدريب", "📊 تقييم ومقارنة", "📁 النتائج والـ Checkpoints"]
+)
+
+
+# ------------------------------- Colorize ----------------------------------
+with tab_color:
+    st.subheader("🎨 لوّن صورة مانجا")
+    st.caption("ارفع صورة (B&W أو أي صورة) واختار الـ checkpoint اللي عايز تجرب بيه.")
+
+    color_mode = st.radio(
+        "الموديل",
+        ["Pix2Pix (UNet)", "Autoencoder Baseline", "مقارنة الاتنين"],
+        horizontal=True,
+        key="color_mode",
+    )
+
+    selected_color_paths: dict[str, Path] = {}
+    selector_cols = st.columns(2)
+    with selector_cols[0]:
+        if color_mode in ("Pix2Pix (UNet)", "مقارنة الاتنين"):
+            pix_path = _choose_checkpoint("pix2pix", "Pix2Pix checkpoint", "color_ckpt_pix2pix")
+            if pix_path:
+                selected_color_paths["pix2pix"] = pix_path
+    with selector_cols[1]:
+        if color_mode in ("Autoencoder Baseline", "مقارنة الاتنين"):
+            ae_path = _choose_checkpoint("autoencoder", "Autoencoder checkpoint", "color_ckpt_autoencoder")
+            if ae_path:
+                selected_color_paths["autoencoder"] = ae_path
+
+    uploaded = st.file_uploader(
+        "ارفع صورة المانجا",
+        type=["png", "jpg", "jpeg", "webp", "bmp"],
+        key="color_upload",
+    )
+    ready = bool(selected_color_paths) and all(selected_color_paths.values())
+    if not ready:
+        _show_checkpoint_selector_missing()
+
+    run_color = st.button(
+        "🎨 لوّن الصورة",
+        type="primary",
+        key="color_run",
+        disabled=(uploaded is None or not ready),
+    )
+
+    if run_color and uploaded is not None and ready:
+        try:
+            image = _load_uploaded_image(uploaded)
+            ts = time.strftime("%Y%m%d_%H%M%S")
+
+            if color_mode == "مقارنة الاتنين":
+                st.markdown("#### المقارنة")
+                cols = st.columns(3)
+                with cols[0]:
+                    st.image(
+                        image.convert("L").convert("RGB"),
+                        caption="Input (B&W)",
+                        width="stretch",
+                    )
+                labels = {"pix2pix": "Pix2Pix (UNet)", "autoencoder": "Autoencoder Baseline"}
+                for col, kind in zip(cols[1:], ["pix2pix", "autoencoder"]):
+                    model = load_model_for_inference(kind, selected_color_paths[kind], device)
+                    _, output = colorize_pil(image, model, device, image_size=IMAGE_SIZE)
+                    out_path = save_pil(output, APP_INFERENCE_DIR / f"{kind}_{ts}.png")
+                    with col:
+                        st.image(
+                            output,
+                            caption=f"{labels[kind]} — {model_summary(model)}",
+                            width="stretch",
+                        )
+                        st.download_button(
+                            f"⬇️ تحميل نتيجة {labels[kind]}",
+                            data=_image_bytes(output),
+                            file_name=f"colorized_{kind}_{ts}.png",
+                            mime="image/png",
+                            key=f"download_{kind}_{ts}",
+                        )
+                    st.caption(f"Saved: `{_rel(out_path)}`")
+            else:
+                kind = "pix2pix" if color_mode == "Pix2Pix (UNet)" else "autoencoder"
+                label = "Pix2Pix (UNet)" if kind == "pix2pix" else "Autoencoder Baseline"
+                model = load_model_for_inference(kind, selected_color_paths[kind], device)
+                input_preview, output = colorize_pil(image, model, device, image_size=IMAGE_SIZE)
+                out_path = save_pil(output, APP_INFERENCE_DIR / f"{kind}_{ts}.png")
+                st.markdown(f"#### النتيجة — {label}")
+                cols = st.columns(2)
+                with cols[0]:
+                    st.image(input_preview, caption="Input (B&W)", width="stretch")
+                with cols[1]:
+                    st.image(
+                        output,
+                        caption=f"AI Colorized — {model_summary(model)}",
+                        width="stretch",
+                    )
+                st.download_button(
+                    "⬇️ تحميل الصورة الملونة PNG",
+                    data=_image_bytes(output),
+                    file_name=f"colorized_{kind}_{ts}.png",
+                    mime="image/png",
+                    key=f"download_{kind}_{ts}",
+                )
+                st.caption(f"Saved: `{_rel(out_path)}`")
+        except Exception as exc:
+            st.error(f"فشل التلوين: {type(exc).__name__}: {exc}")
+
+
+# -------------------------------- Train ------------------------------------
+with tab_train:
+    st.subheader("🚀 تدريب موديل جديد")
+    st.caption(
+        "التدريب بيستخدم نفس المعمارية والإعدادات اللي في النوتبوكس. "
+        "الـ checkpoints بتتحفظ في `checkpoints/` و `checkpoints_autoencoder/`."
+    )
+
+    train_model_label = st.radio(
+        "الموديل",
+        ["Pix2Pix (UNet + PatchGAN)", "Autoencoder Baseline (L1)"],
+        horizontal=True,
+        key="train_model_choice",
+    )
+    train_model_kind = "pix2pix" if train_model_label.startswith("Pix2Pix") else "autoencoder"
+
+    preset = st.radio(
+        "الإعداد",
+        ["Quick test (سريع)", "إعدادات النوتبوك (Full)"],
+        horizontal=True,
+        key="train_preset",
+    )
+    quick = preset.startswith("Quick")
+
+    source_label = st.radio(
+        "مصدر الداتاست",
+        DATA_SOURCE_OPTIONS,
+        index=0 if quick else 1,
+        horizontal=True,
+        key=f"train_source_{'quick' if quick else 'full'}",
+        help=SOURCE_HELP,
+    )
+    dataset_source = _source_key(source_label)
+
+    with st.form("train_form"):
+        if train_model_kind == "pix2pix":
+            if quick:
+                d_pre, d_gan, d_batch, d_cache, d_max, d_vgg = 1, 1, 2, 8, 1, 0.0
+            else:
+                d_pre, d_gan, d_batch, d_cache, d_max, d_vgg = (
+                    PRETRAIN_EPOCHS, GAN_EPOCHS, DEFAULT_BATCH_SIZE, DEFAULT_CACHE_SIZE, 0, VGG_WEIGHT
+                )
+            col1, col2, col3, col4 = st.columns(4)
+            with col1:
+                pretrain_epochs = st.number_input(
+                    "Pretrain epochs (Stage 1)", min_value=0, max_value=200, value=d_pre, step=1
+                )
+            with col2:
+                gan_epochs = st.number_input(
+                    "Pix2Pix epochs (Stage 2)", min_value=0, max_value=200, value=d_gan, step=1
+                )
+            with col3:
+                lr_g = st.number_input(
+                    "LR_G", min_value=1e-5, max_value=1e-2, value=LR_G, step=1e-5, format="%.5f"
+                )
+            with col4:
+                lr_d = st.number_input(
+                    "LR_D", min_value=1e-5, max_value=1e-2, value=LR_D, step=1e-5, format="%.5f"
+                )
+
+            col1, col2, col3, col4 = st.columns(4)
+            with col1:
+                lambda_pixel = st.number_input(
+                    "LAMBDA_PIXEL (L1 weight)", min_value=0.0, max_value=1000.0,
+                    value=LAMBDA_PIXEL, step=10.0
+                )
+            with col2:
+                lambda_gan = st.number_input(
+                    "LAMBDA_GAN", min_value=0.0, max_value=100.0, value=LAMBDA_GAN, step=0.1
+                )
+            with col3:
+                vgg_weight = st.number_input(
+                    "VGG_WEIGHT", min_value=0.0, max_value=5.0, value=d_vgg, step=0.01
+                )
+            with col4:
+                batch_size = st.number_input(
+                    "Batch size", min_value=2, max_value=128, value=d_batch, step=1
+                )
+
+            col1, col2, col3, col4 = st.columns(4)
+            with col1:
+                cache_size = st.number_input(
+                    "RAM cache size", min_value=2, max_value=20000, value=d_cache, step=10
+                )
+            with col2:
+                max_batches = st.number_input(
+                    "Max batches / epoch (0 = all)", min_value=0, max_value=10000, value=d_max, step=1,
+                    help="على CPU خليها صغيرة (مثلًا 1-3) عشان التجربة تخلص بسرعة.",
+                )
+            with col3:
+                seed = st.number_input("Seed", min_value=0, max_value=999999, value=DEFAULT_SEED, step=1)
+            with col4:
+                refresh_cache = st.checkbox(
+                    "تحديث الكاش كل epoch",
+                    value=not quick,
+                    help="بيبث صور جديدة من الداتاست بعد كل epoch. أطفيه في Quick test.",
+                )
+
+            if quick:
+                vgg_note = (
+                    "Quick test: VGG_WEIGHT = 0.0 (بيتخطى تنزيل أوزان VGG19 ~550MB) — "
+                    "smoke test سريع مش تدريب نهائي."
+                )
+            else:
+                vgg_note = (
+                    "Stage 1 بيستخدم VGG19 perceptual loss (أول تشغيل ممكن ينزّل أوزان VGG19) "
+                    "— نفس إعدادات النوتبوك."
+                )
+            st.caption(f"Image size ثابت {IMAGE_SIZE}×{IMAGE_SIZE}. {vgg_note}")
+            submitted = st.form_submit_button("🚀 ابدأ تدريب Pix2Pix", type="primary")
+            if submitted:
+                cfg = {
+                    "dataset": HF_DATASET,
+                    "image_size": IMAGE_SIZE,
+                    "batch_size": int(batch_size),
+                    "cache_size": int(cache_size),
+                    "seed": int(seed),
+                    "source": dataset_source,
+                    "pretrain_epochs": int(pretrain_epochs),
+                    "gan_epochs": int(gan_epochs),
+                    "lr_g": float(lr_g),
+                    "lr_d": float(lr_d),
+                    "lambda_pixel": float(lambda_pixel),
+                    "lambda_gan": float(lambda_gan),
+                    "vgg_weight": float(vgg_weight),
+                    "max_batches": int(max_batches),
+                    "refresh_cache": bool(refresh_cache),
+                }
+                _run_training("pix2pix", cfg)
+        else:
+            if quick:
+                d_epochs, d_batch, d_cache, d_max = 2, 4, 16, 2
+            else:
+                d_epochs, d_batch, d_cache, d_max = (
+                    AUTOENCODER_EPOCHS, DEFAULT_BATCH_SIZE, DEFAULT_CACHE_SIZE, 0
+                )
+            col1, col2, col3, col4 = st.columns(4)
+            with col1:
+                epochs = st.number_input(
+                    "Epochs", min_value=1, max_value=500, value=d_epochs, step=1
+                )
+            with col2:
+                lr = st.number_input(
+                    "Learning rate", min_value=1e-5, max_value=1e-2, value=LR_AE,
+                    step=1e-5, format="%.5f"
+                )
+            with col3:
+                batch_size = st.number_input(
+                    "Batch size", min_value=2, max_value=128, value=d_batch, step=1
+                )
+            with col4:
+                cache_size = st.number_input(
+                    "RAM cache size", min_value=2, max_value=20000, value=d_cache, step=10
+                )
+
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                max_batches = st.number_input(
+                    "Max batches / epoch (0 = all)", min_value=0, max_value=10000, value=d_max, step=1,
+                    help="على CPU خليها صغيرة (مثلًا 1-3) عشان التجربة تخلص بسرعة.",
+                )
+            with col2:
+                seed = st.number_input("Seed", min_value=0, max_value=999999, value=DEFAULT_SEED, step=1)
+            with col3:
+                refresh_cache = st.checkbox(
+                    "تحديث الكاش كل epoch", value=not quick,
+                    help="بيبث صور جديدة من الداتاست بعد كل epoch. أطفيه في Quick test.",
+                )
+
+            st.caption(
+                f"Image size ثابت {IMAGE_SIZE}×{IMAGE_SIZE}. Autoencoder Baseline بـ L1 loss فقط "
+                "(أسرع وأخف من Pix2Pix)."
+            )
+            submitted = st.form_submit_button("🚀 ابدأ تدريب Autoencoder", type="primary")
+            if submitted:
+                cfg = {
+                    "dataset": HF_DATASET,
+                    "image_size": IMAGE_SIZE,
+                    "batch_size": int(batch_size),
+                    "cache_size": int(cache_size),
+                    "seed": int(seed),
+                    "source": dataset_source,
+                    "epochs": int(epochs),
+                    "lr": float(lr),
+                    "max_batches": int(max_batches),
+                    "refresh_cache": bool(refresh_cache),
+                }
+                _run_training("autoencoder", cfg)
+
+
+# ------------------------------- Evaluate ----------------------------------
+with tab_eval:
+    st.subheader("📊 تقييم ومقارنة")
+    st.caption(
+        "تقييم L1 و PSNR على صور من stream بعيد عن صور التدريب (بـ seed مختلف) — "
+        "اختار Quick للتجربة المحلية أو إعداد النوتبوك."
+    )
+
+    eval_mode = st.radio(
+        "الموديل",
+        ["Pix2Pix (UNet)", "Autoencoder Baseline", "مقارنة الاتنين"],
+        horizontal=True,
+        key="eval_mode",
+    )
+
+    eval_paths: dict[str, Path] = {}
+    selector_cols = st.columns(2)
+    with selector_cols[0]:
+        if eval_mode in ("Pix2Pix (UNet)", "مقارنة الاتنين"):
+            p = _choose_checkpoint("pix2pix", "Pix2Pix checkpoint", "eval_ckpt_pix2pix")
+            if p:
+                eval_paths["pix2pix"] = p
+    with selector_cols[1]:
+        if eval_mode in ("Autoencoder Baseline", "مقارنة الاتنين"):
+            p = _choose_checkpoint("autoencoder", "Autoencoder checkpoint", "eval_ckpt_autoencoder")
+            if p:
+                eval_paths["autoencoder"] = p
+
+    eval_ready = bool(eval_paths) and all(eval_paths.values())
+    if not eval_ready:
+        _show_checkpoint_selector_missing()
+
+    eval_preset = st.radio(
+        "إعداد التقييم",
+        ["Quick (16 صورة — سريع)", "Notebook (200 صورة / 20 batch)"],
+        horizontal=True,
+        key="eval_preset",
+        help="Quick مناسب للجهاز المحلي (CPU) وبيستخدم rows API. إعداد النوتبوك أكبر وأبطأ.",
+    )
+    eval_quick = eval_preset.startswith("Quick")
+    eval_source_label = st.radio(
+        "مصدر بيانات التقييم",
+        DATA_SOURCE_OPTIONS,
+        index=0 if eval_quick else 1,
+        horizontal=True,
+        key=f"eval_source_{'quick' if eval_quick else 'full'}",
+        help=SOURCE_HELP,
+    )
+    eval_source = _source_key(eval_source_label)
+    d_cache, d_batch, d_max = (
+        (16, 8, 2) if eval_quick else (DEFAULT_EVAL_CACHE_SIZE, DEFAULT_BATCH_SIZE, DEFAULT_EVAL_BATCHES)
+    )
+
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        eval_cache_size = st.number_input(
+            "Eval cache size", min_value=2, max_value=5000, value=d_cache, step=2
+        )
+    with col2:
+        eval_batch_size = st.number_input(
+            "Batch size", min_value=2, max_value=128, value=d_batch, step=1
+        )
+    with col3:
+        eval_max_batches = st.number_input(
+            "Max eval batches", min_value=1, max_value=1000, value=d_max, step=1
+        )
+
+    run_eval = st.button(
+        "📊 ابدأ التقييم",
+        type="primary",
+        key="eval_run",
+        disabled=not eval_ready,
+    )
+
+    if run_eval and eval_ready:
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        st.info(
+            f"Dataset: `{HF_DATASET}` · Source: **{eval_source_label}** · "
+            f"Eval images: {eval_cache_size} · Device: {device_label(device)}"
+        )
+        eval_progress = st.progress(0.0, text="تجهيز صور التقييم...")
+
+        def on_eval_cache(filled, target, skipped):
+            eval_progress.progress(
+                min(1.0, filled / max(target, 1)),
+                text=f"تجهيز صور التقييم: {filled}/{target}",
+            )
+
+        try:
+            eval_dataset = build_dataset(
+                dataset_name=HF_DATASET,
+                image_size=IMAGE_SIZE,
+                cache_size=int(eval_cache_size),
+                seed=DEFAULT_EVAL_SEED,
+                progress_callback=on_eval_cache,
+                source=eval_source,
+            )
+        except Exception as exc:
+            eval_progress.empty()
+            st.error(f"فشل تجهيز الداتاست: {type(exc).__name__}: {exc}")
+        else:
+            eval_progress.progress(1.0, text=f"✅ صور التقييم جاهزة: {len(eval_dataset)}")
+            eval_loader = make_loader(
+                eval_dataset,
+                batch_size=int(eval_batch_size),
+                shuffle=False,
+                device=device,
+                drop_last=False,
+            )
+            if len(eval_loader) == 0:
+                st.error("مفيش batches للتقييم — زوّد Eval cache size.")
+            else:
+                first_bw, first_color = next(iter(eval_loader))
+                first_bw = first_bw[:3].detach().cpu()
+                first_color = first_color[:3].detach().cpu()
+
+                results: list[dict] = []
+                grids: dict[str, Image.Image] = {}
+                labels = {"pix2pix": "Pix2Pix (UNet)", "autoencoder": "Autoencoder Baseline"}
+                batch_progress = st.progress(0.0, text="Batch 0/0")
+                for kind in eval_paths:
+                    model = load_model_for_inference(kind, eval_paths[kind], device)
+                    st.write(f"**{labels[kind]}** — `{_rel(eval_paths[kind])}`")
+
+                    def on_eval_batch(batch_idx, total, info):
+                        batch_progress.progress(
+                            min(1.0, batch_idx / max(total, 1)),
+                            text=(
+                                f"{labels[kind]} — batch {batch_idx}/{total} · "
+                                f"L1: {info['l1']:.4f} · PSNR: {info['psnr']:.2f} dB"
+                            ),
+                        )
+
+                    metrics = evaluate(
+                        model,
+                        eval_loader,
+                        device,
+                        max_batches=int(eval_max_batches),
+                        on_batch=on_eval_batch,
+                    )
+                    results.append(
+                        {
+                            "Model": labels[kind],
+                            "Checkpoint": _rel(eval_paths[kind]),
+                            "L1 loss": round(metrics["l1"], 4),
+                            "PSNR (dB)": round(metrics["psnr"], 2),
+                            "Batches": metrics["batches"],
+                        }
+                    )
+                    grid = make_sample_grid(
+                        model,
+                        first_bw,
+                        first_color,
+                        device,
+                        max_items=min(3, int(first_bw.shape[0])),
+                    )
+                    grid_path = save_pil(grid, APP_EVAL_DIR / f"eval_{kind}_{ts}.png")
+                    grids[kind] = grid
+                    st.caption(f"Sample grid saved: `{_rel(grid_path)}`")
+
+                st.markdown("#### النتايج")
+                st.dataframe(results, width="stretch", hide_index=True)
+
+                st.markdown("#### عينات من التقييم (B&W / Prediction / Ground truth)")
+                grid_cols = st.columns(len(grids))
+                for col, (kind, grid) in zip(grid_cols, grids.items()):
+                    with col:
+                        st.image(
+                            grid,
+                            caption=labels[kind],
+                            width="stretch",
+                        )
+
+                report_path = _write_json(
+                    APP_EVAL_DIR / f"eval_{ts}.json",
+                    {
+                        "date": ts,
+                        "dataset": HF_DATASET,
+                        "source": eval_source,
+                        "preset": eval_preset,
+                        "cache_size": int(eval_cache_size),
+                        "batch_size": int(eval_batch_size),
+                        "max_batches": int(eval_max_batches),
+                        "results": results,
+                    },
+                )
+                st.success(f"تم حفظ التقرير: `{_rel(report_path)}`")
+
+
+# ------------------------------- Results -----------------------------------
+with tab_results:
+    st.subheader("📁 الـ Checkpoints")
+    entries = list_checkpoints()
+    if entries:
+        table = [
+            {
+                "Model": "Autoencoder" if item["kind"] == "autoencoder" else ("Pix2Pix" if item["kind"] == "pix2pix" else "Unknown"),
+                "Checkpoint": item["rel_path"],
+                "Size (MB)": round(item["size_mb"], 1),
+                "Modified": item["modified_str"],
+            }
+            for item in entries
+        ]
+        st.dataframe(table, width="stretch", hide_index=True)
+    else:
+        st.info(
+            "مفيش checkpoints لسه. درّب موديل من تبويب 🚀 تدريب، أو حط checkpoint جاهز "
+            "في `checkpoints/` (Pix2Pix) أو `checkpoints_autoencoder/` (Autoencoder)."
+        )
+
+    st.caption(
+        "لو عندك checkpoint من Kaggle (مثل `checkpoints/manga_colorizer_pix2pix_final.pth`)، "
+        "نزّله وحطه في نفس المسار هنا وهيبان في قوائم الاختيار."
+    )
+
+    st.divider()
+    st.subheader("🖼️ آخر النتائج المحفوظة")
+    image_exts = {".png", ".jpg", ".jpeg", ".webp"}
+    gallery_dirs = [
+        APP_INFERENCE_DIR,
+        APP_EVAL_DIR,
+        APP_TRAIN_DIR,
+        OUTPUT_DIR / "visualizations",
+        OUTPUT_DIR / "demo",
+        OUTPUT_DIR / "loss_plots",
+        AUTOENCODER_OUTPUT_DIR / "visualizations",
+        AUTOENCODER_OUTPUT_DIR / "demo",
+    ]
+    images: list[dict] = []
+    seen_imgs: set[Path] = set()
+    for folder in gallery_dirs:
+        if not folder.exists():
+            continue
+        for file in folder.rglob("*"):
+            if not file.is_file() or file.suffix.lower() not in image_exts:
+                continue
+            resolved = file.resolve()
+            if resolved in seen_imgs:
+                continue
+            seen_imgs.add(resolved)
+            stat = file.stat()
+            images.append(
+                {
+                    "path": file,
+                    "modified": stat.st_mtime,
+                    "modified_str": time.strftime("%Y-%m-%d %H:%M", time.localtime(stat.st_mtime)),
+                }
+            )
+    images.sort(key=lambda item: item["modified"], reverse=True)
+    images = images[:18]
+
+    if not images:
+        st.info("لسه مفيش صور نتايج محفوظة. أول ما تلون صورة أو تدرّب/تقيّم هتظهر هنا.")
+    else:
+        cols_per_row = 3
+        for start in range(0, len(images), cols_per_row):
+            row = images[start : start + cols_per_row]
+            cols = st.columns(cols_per_row)
+            for col, item in zip(cols, row):
+                with col:
+                    st.image(
+                        str(item["path"]),
+                        caption=f"{_rel(item['path'])} · {item['modified_str']}",
+                        width="stretch",
+                    )
