@@ -218,8 +218,11 @@ Increase the epoch counts and `CACHE_SIZE` for longer runs if GPU time allows.
 
 ## Notes & Next Steps
 
-- The notebook is committed **without outputs** to keep the repository lightweight; run it to
-  generate checkpoints, loss curves and sample colorizations.
+- The training notebooks (`manga_colorization.ipynb`, `autoencoder_baseline.ipynb`) are committed
+  **without outputs** to keep the repository lightweight; run them to generate checkpoints, loss
+  curves and sample colorizations.
+- `trials.ipynb` is committed **with its executed outputs** (the `TRIALS` tables) so it reads
+  directly on GitHub without running it first.
 - **Resuming:** set the checkpoint path and call `load_generator()` (supports both the Stage 1
   `model_state_dict` format and the Stage 2 `generator` format).
 - **Hugging Face upload:** the optional upload cell targets `ahmedmousa44/manga-colorizer` and only
