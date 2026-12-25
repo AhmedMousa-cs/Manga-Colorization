@@ -74,13 +74,14 @@ from manga_app.training import (
 st.set_page_config(page_title="Manga Colorization Studio", page_icon="🎨", layout="wide")
 ensure_directories()
 
-SOURCE_ROWS_API = "HF rows API (سريع)"
-SOURCE_STREAMING = "HF streaming (زي النوتبوك)"
+SOURCE_ROWS_API = "HF rows API (fast)"
+SOURCE_STREAMING = "HF streaming (like the notebook)"
 DATA_SOURCE_OPTIONS = [SOURCE_ROWS_API, SOURCE_STREAMING]
 SOURCE_HELP = (
-    "rows API بيجيب صفحات JSON صغيرة + الصور مباشرة من Hugging Face datasets-server "
-    "فبيكون جاهز في ثواني. streaming هو نفس `load_dataset(..., streaming=True)` اللي في "
-    "النوتبوك، بس أول عينة بتستنى تنزيل أول parquet shard (حوالي 500 MB)."
+    "The rows API fetches small JSON pages and images directly from the Hugging Face "
+    "datasets-server, so it is ready in seconds. Streaming uses the same "
+    "`load_dataset(..., streaming=True)` call as the notebook, but the first sample waits "
+    "for the first parquet shard (~500 MB) to download."
 )
 
 
@@ -135,12 +136,12 @@ def _choose_checkpoint(kind: str, label: str, key: str):
             chosen = entries[labels.index(choice)]["path"]
     else:
         target = CHECKPOINT_DIR if kind == "pix2pix" else AUTOENCODER_CHECKPOINT_DIR
-        st.caption(f"مفيش checkpoint لسه. شغّل التدريب أولًا أو حط ملف `.pth` في `{target}`.")
+        st.caption(f"No checkpoint yet. Run training first or place a `.pth` file in `{target}`.")
 
-    with st.expander("أو حدد مسار checkpoint يدويًا", expanded=not entries):
+    with st.expander("Or enter a checkpoint path manually", expanded=not entries):
         default_dir = CHECKPOINT_DIR if kind == "pix2pix" else AUTOENCODER_CHECKPOINT_DIR
         manual = st.text_input(
-            "مسار ملف الـ checkpoint",
+            "Checkpoint file path",
             value="",
             key=f"{key}_manual",
             placeholder=str(default_dir / "model.pth"),
@@ -151,7 +152,7 @@ def _choose_checkpoint(kind: str, label: str, key: str):
 
 
 def _show_checkpoint_selector_missing():
-    st.info("اختار checkpoint صالح أولًا (أو درّب موديل من تبويب 🚀 تدريب).")
+    st.info("Select a valid checkpoint first (or train a model from the 🚀 Train tab).")
 
 
 # ---------------------------------------------------------------------------
@@ -161,14 +162,14 @@ def _show_checkpoint_selector_missing():
 device = get_device()
 
 with st.sidebar:
-    st.header("⚙️ حالة النظام")
+    st.header("⚙️ System Status")
     st.write(f"**Device:** {device_label(device)}")
     st.write(f"**PyTorch:** `{torch.__version__}`")
-    st.write("**المكتبات:**")
+    st.write("**Libraries:**")
     for module, label in (
         ("streamlit", "Streamlit"),
         ("PIL", "Pillow"),
-        ("datasets", "datasets (تدريب/تقييم)"),
+        ("datasets", "datasets (training/evaluation)"),
         ("torchvision", "torchvision (VGG19)"),
         ("huggingface_hub", "huggingface_hub"),
     ):
@@ -177,16 +178,16 @@ with st.sidebar:
 
     if device.type == "cpu":
         st.warning(
-            "مفيش GPU على الجهاز ده. التدريب الكامل على CPU بطيء جدًا — "
-            "استخدم **Quick test** أو `max_batches` صغير، أو شغّل التدريب على Kaggle/Colab GPU."
+            "No GPU on this machine. Full training on CPU is very slow — "
+            "use **Quick test** or a small `max_batches`, or run training on a Kaggle/Colab GPU."
         )
 
     st.divider()
     st.caption("Dataset: [MichaelP84/manga-colorization-dataset]"
                "(https://huggingface.co/datasets/MichaelP84/manga-colorization-dataset)")
-    st.caption("الصور والـ checkpoints بتتحفظ جوه فولدر المشروع.")
+    st.caption("Images and checkpoints are saved inside the project folder.")
     quick_ckpts = len(list_checkpoints())
-    st.caption(f"Checkpoints متاحة: **{quick_ckpts}**")
+    st.caption(f"Available checkpoints: **{quick_ckpts}**")
 
 
 # ---------------------------------------------------------------------------
@@ -199,10 +200,10 @@ def _run_training(model_kind: str, cfg: dict) -> None:
     max_batches = cfg["max_batches"] or None
 
     if cfg["cache_size"] < cfg["batch_size"]:
-        st.error("`CACHE_SIZE` لازم يكون أكبر من أو يساوي `BATCH_SIZE`.")
+        st.error("`CACHE_SIZE` must be greater than or equal to `BATCH_SIZE`.")
         return
     if device_now.type == "cpu":
-        st.warning("التدريب شغال على CPU — ممكن ياخد وقت طويل. الأفضل Quick test أو GPU.")
+        st.warning("Training is running on CPU and may take a long time. Quick test or a GPU is recommended.")
 
     source_label = SOURCE_ROWS_API if cfg.get("source") == "rows_api" else SOURCE_STREAMING
     st.info(
@@ -211,16 +212,16 @@ def _run_training(model_kind: str, cfg: dict) -> None:
         f"Image size: {cfg['image_size']} · Cache: {cfg['cache_size']}"
     )
 
-    cache_progress = st.progress(0.0, text="تجهيز الكاش من الداتاست...")
+    cache_progress = st.progress(0.0, text="Preparing the dataset cache...")
     last_cache = {"filled": -1, "target": cfg["cache_size"]}
 
     def on_cache(filled, target, skipped):
         last_cache["filled"] = filled
         last_cache["target"] = target
-        note = f" — تم تخطي {skipped}" if skipped else ""
+        note = f" — skipped {skipped}" if skipped else ""
         cache_progress.progress(
             min(1.0, filled / max(target, 1)),
-            text=f"تجهيز الكاش: {filled}/{target}{note}",
+            text=f"Preparing cache: {filled}/{target}{note}",
         )
 
     try:
@@ -234,25 +235,25 @@ def _run_training(model_kind: str, cfg: dict) -> None:
         )
     except Exception as exc:
         cache_progress.empty()
-        st.error(f"فشل تجهيز الداتاست: {type(exc).__name__}: {exc}")
+        st.error(f"Failed to prepare the dataset: {type(exc).__name__}: {exc}")
         st.code("pip install -r requirements-app.txt")
         return
 
-    cache_progress.progress(1.0, text=f"✅ الكاش جاهز: {len(dataset)} صورة")
+    cache_progress.progress(1.0, text=f"✅ Cache ready: {len(dataset)} images")
     if len(dataset) < 2:
-        st.error("الكاش فيه أقل من صورتين — زوّد `CACHE_SIZE`.")
+        st.error("The cache has fewer than two images — increase `CACHE_SIZE`.")
         return
 
     train_loader = make_loader(dataset, batch_size=cfg["batch_size"], shuffle=True, device=device_now)
     if len(train_loader) == 0:
-        st.error("مفيش batches كفاية للتدريب — زوّد `CACHE_SIZE` أو قلل `BATCH_SIZE`.")
+        st.error("Not enough batches for training — increase `CACHE_SIZE` or reduce `BATCH_SIZE`.")
         return
 
     sample_bw, sample_color = next(iter(train_loader))
     sample_bw = sample_bw[:3].detach().cpu()
     sample_color = sample_color[:3].detach().cpu()
 
-    st.success(f"الداتاست جاهزة: {len(dataset)} صورة · {len(train_loader)} batch/epoch.")
+    st.success(f"Dataset ready: {len(dataset)} images · {len(train_loader)} batches/epoch.")
 
     # Preserve an existing final checkpoint (e.g. the real Kaggle one) before
     # a new run overwrites the standard filename.
@@ -264,10 +265,10 @@ def _run_training(model_kind: str, cfg: dict) -> None:
     try:
         backup_path = backup_checkpoint(final_target, ts)
     except Exception as exc:
-        st.error(f"مش قادر أعمل نسخة احتياطية من الـ checkpoint الحالي: {type(exc).__name__}: {exc}")
+        st.error(f"Could not back up the current checkpoint: {type(exc).__name__}: {exc}")
         return
 
-    epoch_progress = st.progress(0.0, text="في انتظار بدء التدريب...")
+    epoch_progress = st.progress(0.0, text="Waiting for training to start...")
     batch_progress = st.progress(0.0, text="Batch 0/0")
     chart_placeholder = st.empty()
     sample_placeholder = st.empty()
@@ -280,10 +281,10 @@ def _run_training(model_kind: str, cfg: dict) -> None:
     def refresh_cache(label: str):
         if not cfg["refresh_cache"]:
             return
-        cache_progress.progress(0.0, text=f"تحديث الكاش بعد {label}...")
+        cache_progress.progress(0.0, text=f"Refreshing the cache after {label}...")
         last_cache["filled"] = -1
         dataset.fill_cache(verbose=False)
-        cache_progress.progress(1.0, text=f"✅ تم تحديث الكاش: {len(dataset)} صورة")
+        cache_progress.progress(1.0, text=f"✅ Cache refreshed: {len(dataset)} images")
 
     def update_sample(model, caption: str, path: Path):
         grid = make_sample_grid(
@@ -382,19 +383,19 @@ def _run_training(model_kind: str, cfg: dict) -> None:
             )
             backup_note = f"\n\n🗂️ Backup: `{_rel(backup_path)}`" if backup_path else ""
             st.success(
-                f"تم تدريب Autoencoder ✅\n\n"
+                f"Autoencoder training complete ✅\n\n"
                 f"Checkpoint: `{_rel(final_path)}` · History: `{_rel(history_path)}`"
                 f"{backup_note}"
             )
 
         else:  # Pix2Pix
             if float(cfg["vgg_weight"]) > 0:
-                logs.append("تجهيز VGG19 perceptual loss (أول مرة ممكن ينزّل الأوزان)...")
+                logs.append("Setting up VGG19 perceptual loss (the first run may download the weights)...")
                 show_logs()
                 perceptual = VGGPerceptualLoss(device_now)
             else:
                 perceptual = None
-                logs.append("VGG_WEIGHT = 0 → Stage 1 من غير VGG19 (L1 فقط).")
+                logs.append("VGG_WEIGHT = 0 → Stage 1 without VGG19 (L1 only).")
                 show_logs()
             generator = UNet().to(device_now)
             discriminator = PatchGANDiscriminator(in_channels=6).to(device_now)
@@ -592,12 +593,12 @@ def _run_training(model_kind: str, cfg: dict) -> None:
             )
             backup_note = f"\n\n🗂️ Backup: `{_rel(backup_path)}`" if backup_path else ""
             st.success(
-                f"تم تدريب Pix2Pix ✅\n\n"
+                f"Pix2Pix training complete ✅\n\n"
                 f"Checkpoint: `{_rel(final_path)}` · History: `{_rel(history_path)}`"
                 f"{backup_note}"
             )
     except Exception as exc:
-        st.error(f"حصل خطأ أثناء التدريب: {type(exc).__name__}: {exc}")
+        st.error(f"An error occurred during training: {type(exc).__name__}: {exc}")
 
 
 # ---------------------------------------------------------------------------
@@ -606,23 +607,23 @@ def _run_training(model_kind: str, cfg: dict) -> None:
 
 st.title("🎨 Manga Colorization Studio")
 st.caption(
-    "لوّن صفحات المانجا، درّب Pix2Pix أو Autoencoder Baseline، قيّم النتايج وقارن الموديلين — "
-    "كله من مكان واحد من غير ما تفتح النوتبوكس."
+    "Colorize manga pages, train Pix2Pix or the Autoencoder Baseline, evaluate results, and compare both models — "
+    "all from one place without opening the notebooks."
 )
 
 tab_color, tab_train, tab_eval, tab_results = st.tabs(
-    ["🎨 تلوين صورة", "🚀 تدريب", "📊 تقييم ومقارنة", "📁 النتائج والـ Checkpoints"]
+    ["🎨 Colorize", "🚀 Train", "📊 Evaluate & Compare", "📁 Results & Checkpoints"]
 )
 
 
 # ------------------------------- Colorize ----------------------------------
 with tab_color:
-    st.subheader("🎨 لوّن صورة مانجا")
-    st.caption("ارفع صورة (B&W أو أي صورة) واختار الـ checkpoint اللي عايز تجرب بيه.")
+    st.subheader("🎨 Colorize a Manga Page")
+    st.caption("Upload an image (B&W or any image) and choose the checkpoint you want to try.")
 
     color_mode = st.radio(
-        "الموديل",
-        ["Pix2Pix (UNet)", "Autoencoder Baseline", "مقارنة الاتنين"],
+        "Model",
+        ["Pix2Pix (UNet)", "Autoencoder Baseline", "Compare Both"],
         horizontal=True,
         key="color_mode",
     )
@@ -630,18 +631,18 @@ with tab_color:
     selected_color_paths: dict[str, Path] = {}
     selector_cols = st.columns(2)
     with selector_cols[0]:
-        if color_mode in ("Pix2Pix (UNet)", "مقارنة الاتنين"):
+        if color_mode in ("Pix2Pix (UNet)", "Compare Both"):
             pix_path = _choose_checkpoint("pix2pix", "Pix2Pix checkpoint", "color_ckpt_pix2pix")
             if pix_path:
                 selected_color_paths["pix2pix"] = pix_path
     with selector_cols[1]:
-        if color_mode in ("Autoencoder Baseline", "مقارنة الاتنين"):
+        if color_mode in ("Autoencoder Baseline", "Compare Both"):
             ae_path = _choose_checkpoint("autoencoder", "Autoencoder checkpoint", "color_ckpt_autoencoder")
             if ae_path:
                 selected_color_paths["autoencoder"] = ae_path
 
     uploaded = st.file_uploader(
-        "ارفع صورة المانجا",
+        "Upload manga image",
         type=["png", "jpg", "jpeg", "webp", "bmp"],
         key="color_upload",
     )
@@ -650,7 +651,7 @@ with tab_color:
         _show_checkpoint_selector_missing()
 
     run_color = st.button(
-        "🎨 لوّن الصورة",
+        "🎨 Colorize Image",
         type="primary",
         key="color_run",
         disabled=(uploaded is None or not ready),
@@ -661,8 +662,8 @@ with tab_color:
             image = _load_uploaded_image(uploaded)
             ts = time.strftime("%Y%m%d_%H%M%S")
 
-            if color_mode == "مقارنة الاتنين":
-                st.markdown("#### المقارنة")
+            if color_mode == "Compare Both":
+                st.markdown("#### Comparison")
                 cols = st.columns(3)
                 with cols[0]:
                     st.image(
@@ -682,7 +683,7 @@ with tab_color:
                             width="stretch",
                         )
                         st.download_button(
-                            f"⬇️ تحميل نتيجة {labels[kind]}",
+                            f"⬇️ Download {labels[kind]} result",
                             data=_image_bytes(output),
                             file_name=f"colorized_{kind}_{ts}.png",
                             mime="image/png",
@@ -695,7 +696,7 @@ with tab_color:
                 model = load_model_for_inference(kind, selected_color_paths[kind], device)
                 input_preview, output = colorize_pil(image, model, device, image_size=IMAGE_SIZE)
                 out_path = save_pil(output, APP_INFERENCE_DIR / f"{kind}_{ts}.png")
-                st.markdown(f"#### النتيجة — {label}")
+                st.markdown(f"#### Result — {label}")
                 cols = st.columns(2)
                 with cols[0]:
                     st.image(input_preview, caption="Input (B&W)", width="stretch")
@@ -706,7 +707,7 @@ with tab_color:
                         width="stretch",
                     )
                 st.download_button(
-                    "⬇️ تحميل الصورة الملونة PNG",
+                    "⬇️ Download Colorized PNG",
                     data=_image_bytes(output),
                     file_name=f"colorized_{kind}_{ts}.png",
                     mime="image/png",
@@ -714,19 +715,19 @@ with tab_color:
                 )
                 st.caption(f"Saved: `{_rel(out_path)}`")
         except Exception as exc:
-            st.error(f"فشل التلوين: {type(exc).__name__}: {exc}")
+            st.error(f"Colorization failed: {type(exc).__name__}: {exc}")
 
 
 # -------------------------------- Train ------------------------------------
 with tab_train:
-    st.subheader("🚀 تدريب موديل جديد")
+    st.subheader("🚀 Train a New Model")
     st.caption(
-        "التدريب بيستخدم نفس المعمارية والإعدادات اللي في النوتبوكس. "
-        "الـ checkpoints بتتحفظ في `checkpoints/` و `checkpoints_autoencoder/`."
+        "Training uses the same architecture and settings as the notebooks. "
+        "Checkpoints are saved to `checkpoints/` and `checkpoints_autoencoder/`."
     )
 
     train_model_label = st.radio(
-        "الموديل",
+        "Model",
         ["Pix2Pix (UNet + PatchGAN)", "Autoencoder Baseline (L1)"],
         horizontal=True,
         key="train_model_choice",
@@ -734,15 +735,15 @@ with tab_train:
     train_model_kind = "pix2pix" if train_model_label.startswith("Pix2Pix") else "autoencoder"
 
     preset = st.radio(
-        "الإعداد",
-        ["Quick test (سريع)", "إعدادات النوتبوك (Full)"],
+        "Preset",
+        ["Quick test (fast)", "Notebook settings (Full)"],
         horizontal=True,
         key="train_preset",
     )
     quick = preset.startswith("Quick")
 
     source_label = st.radio(
-        "مصدر الداتاست",
+        "Dataset source",
         DATA_SOURCE_OPTIONS,
         index=0 if quick else 1,
         horizontal=True,
@@ -804,29 +805,29 @@ with tab_train:
             with col2:
                 max_batches = st.number_input(
                     "Max batches / epoch (0 = all)", min_value=0, max_value=10000, value=d_max, step=1,
-                    help="على CPU خليها صغيرة (مثلًا 1-3) عشان التجربة تخلص بسرعة.",
+                    help="On CPU, keep this small (e.g. 1-3) so the run finishes quickly.",
                 )
             with col3:
                 seed = st.number_input("Seed", min_value=0, max_value=999999, value=DEFAULT_SEED, step=1)
             with col4:
                 refresh_cache = st.checkbox(
-                    "تحديث الكاش كل epoch",
+                    "Refresh cache every epoch",
                     value=not quick,
-                    help="بيبث صور جديدة من الداتاست بعد كل epoch. أطفيه في Quick test.",
+                    help="Fetches new images from the dataset after each epoch. Turn off for Quick test.",
                 )
 
             if quick:
                 vgg_note = (
-                    "Quick test: VGG_WEIGHT = 0.0 (بيتخطى تنزيل أوزان VGG19 ~550MB) — "
-                    "smoke test سريع مش تدريب نهائي."
+                    "Quick test: VGG_WEIGHT = 0.0 (skips downloading the ~550 MB VGG19 weights) — "
+                    "a fast smoke test, not a full training run."
                 )
             else:
                 vgg_note = (
-                    "Stage 1 بيستخدم VGG19 perceptual loss (أول تشغيل ممكن ينزّل أوزان VGG19) "
-                    "— نفس إعدادات النوتبوك."
+                    "Stage 1 uses VGG19 perceptual loss (the first run may download the VGG19 weights) "
+                    "— same settings as the notebook."
                 )
-            st.caption(f"Image size ثابت {IMAGE_SIZE}×{IMAGE_SIZE}. {vgg_note}")
-            submitted = st.form_submit_button("🚀 ابدأ تدريب Pix2Pix", type="primary")
+            st.caption(f"Fixed image size: {IMAGE_SIZE}×{IMAGE_SIZE}. {vgg_note}")
+            submitted = st.form_submit_button("🚀 Start Pix2Pix Training", type="primary")
             if submitted:
                 cfg = {
                     "dataset": HF_DATASET,
@@ -876,21 +877,21 @@ with tab_train:
             with col1:
                 max_batches = st.number_input(
                     "Max batches / epoch (0 = all)", min_value=0, max_value=10000, value=d_max, step=1,
-                    help="على CPU خليها صغيرة (مثلًا 1-3) عشان التجربة تخلص بسرعة.",
+                    help="On CPU, keep this small (e.g. 1-3) so the run finishes quickly.",
                 )
             with col2:
                 seed = st.number_input("Seed", min_value=0, max_value=999999, value=DEFAULT_SEED, step=1)
             with col3:
                 refresh_cache = st.checkbox(
-                    "تحديث الكاش كل epoch", value=not quick,
-                    help="بيبث صور جديدة من الداتاست بعد كل epoch. أطفيه في Quick test.",
+                    "Refresh cache every epoch", value=not quick,
+                    help="Fetches new images from the dataset after each epoch. Turn off for Quick test.",
                 )
 
             st.caption(
-                f"Image size ثابت {IMAGE_SIZE}×{IMAGE_SIZE}. Autoencoder Baseline بـ L1 loss فقط "
-                "(أسرع وأخف من Pix2Pix)."
+                f"Fixed image size: {IMAGE_SIZE}×{IMAGE_SIZE}. Autoencoder Baseline uses L1 loss only "
+                "(faster and lighter than Pix2Pix)."
             )
-            submitted = st.form_submit_button("🚀 ابدأ تدريب Autoencoder", type="primary")
+            submitted = st.form_submit_button("🚀 Start Autoencoder Training", type="primary")
             if submitted:
                 cfg = {
                     "dataset": HF_DATASET,
@@ -909,15 +910,15 @@ with tab_train:
 
 # ------------------------------- Evaluate ----------------------------------
 with tab_eval:
-    st.subheader("📊 تقييم ومقارنة")
+    st.subheader("📊 Evaluate & Compare")
     st.caption(
-        "تقييم L1 و PSNR على صور من stream بعيد عن صور التدريب (بـ seed مختلف) — "
-        "اختار Quick للتجربة المحلية أو إعداد النوتبوك."
+        "Evaluate L1 and PSNR on images from a stream separate from the training images (with a different seed) — "
+        "choose Quick for local testing or Notebook settings."
     )
 
     eval_mode = st.radio(
-        "الموديل",
-        ["Pix2Pix (UNet)", "Autoencoder Baseline", "مقارنة الاتنين"],
+        "Model",
+        ["Pix2Pix (UNet)", "Autoencoder Baseline", "Compare Both"],
         horizontal=True,
         key="eval_mode",
     )
@@ -925,12 +926,12 @@ with tab_eval:
     eval_paths: dict[str, Path] = {}
     selector_cols = st.columns(2)
     with selector_cols[0]:
-        if eval_mode in ("Pix2Pix (UNet)", "مقارنة الاتنين"):
+        if eval_mode in ("Pix2Pix (UNet)", "Compare Both"):
             p = _choose_checkpoint("pix2pix", "Pix2Pix checkpoint", "eval_ckpt_pix2pix")
             if p:
                 eval_paths["pix2pix"] = p
     with selector_cols[1]:
-        if eval_mode in ("Autoencoder Baseline", "مقارنة الاتنين"):
+        if eval_mode in ("Autoencoder Baseline", "Compare Both"):
             p = _choose_checkpoint("autoencoder", "Autoencoder checkpoint", "eval_ckpt_autoencoder")
             if p:
                 eval_paths["autoencoder"] = p
@@ -940,15 +941,15 @@ with tab_eval:
         _show_checkpoint_selector_missing()
 
     eval_preset = st.radio(
-        "إعداد التقييم",
-        ["Quick (16 صورة — سريع)", "Notebook (200 صورة / 20 batch)"],
+        "Evaluation preset",
+        ["Quick (16 images — fast)", "Notebook (200 images / 20 batches)"],
         horizontal=True,
         key="eval_preset",
-        help="Quick مناسب للجهاز المحلي (CPU) وبيستخدم rows API. إعداد النوتبوك أكبر وأبطأ.",
+        help="Quick is suitable for a local CPU machine and uses the rows API. Notebook settings are larger and slower.",
     )
     eval_quick = eval_preset.startswith("Quick")
     eval_source_label = st.radio(
-        "مصدر بيانات التقييم",
+        "Evaluation data source",
         DATA_SOURCE_OPTIONS,
         index=0 if eval_quick else 1,
         horizontal=True,
@@ -975,7 +976,7 @@ with tab_eval:
         )
 
     run_eval = st.button(
-        "📊 ابدأ التقييم",
+        "📊 Start Evaluation",
         type="primary",
         key="eval_run",
         disabled=not eval_ready,
@@ -987,12 +988,12 @@ with tab_eval:
             f"Dataset: `{HF_DATASET}` · Source: **{eval_source_label}** · "
             f"Eval images: {eval_cache_size} · Device: {device_label(device)}"
         )
-        eval_progress = st.progress(0.0, text="تجهيز صور التقييم...")
+        eval_progress = st.progress(0.0, text="Preparing evaluation images...")
 
         def on_eval_cache(filled, target, skipped):
             eval_progress.progress(
                 min(1.0, filled / max(target, 1)),
-                text=f"تجهيز صور التقييم: {filled}/{target}",
+                text=f"Preparing evaluation images: {filled}/{target}",
             )
 
         try:
@@ -1006,9 +1007,9 @@ with tab_eval:
             )
         except Exception as exc:
             eval_progress.empty()
-            st.error(f"فشل تجهيز الداتاست: {type(exc).__name__}: {exc}")
+            st.error(f"Failed to prepare the dataset: {type(exc).__name__}: {exc}")
         else:
-            eval_progress.progress(1.0, text=f"✅ صور التقييم جاهزة: {len(eval_dataset)}")
+            eval_progress.progress(1.0, text=f"✅ Evaluation images ready: {len(eval_dataset)}")
             eval_loader = make_loader(
                 eval_dataset,
                 batch_size=int(eval_batch_size),
@@ -1017,7 +1018,7 @@ with tab_eval:
                 drop_last=False,
             )
             if len(eval_loader) == 0:
-                st.error("مفيش batches للتقييم — زوّد Eval cache size.")
+                st.error("No batches for evaluation — increase Eval cache size.")
             else:
                 first_bw, first_color = next(iter(eval_loader))
                 first_bw = first_bw[:3].detach().cpu()
@@ -1067,10 +1068,10 @@ with tab_eval:
                     grids[kind] = grid
                     st.caption(f"Sample grid saved: `{_rel(grid_path)}`")
 
-                st.markdown("#### النتايج")
+                st.markdown("#### Results")
                 st.dataframe(results, width="stretch", hide_index=True)
 
-                st.markdown("#### عينات من التقييم (B&W / Prediction / Ground truth)")
+                st.markdown("#### Evaluation Samples (B&W / Prediction / Ground Truth)")
                 grid_cols = st.columns(len(grids))
                 for col, (kind, grid) in zip(grid_cols, grids.items()):
                     with col:
@@ -1093,12 +1094,12 @@ with tab_eval:
                         "results": results,
                     },
                 )
-                st.success(f"تم حفظ التقرير: `{_rel(report_path)}`")
+                st.success(f"Report saved: `{_rel(report_path)}`")
 
 
 # ------------------------------- Results -----------------------------------
 with tab_results:
-    st.subheader("📁 الـ Checkpoints")
+    st.subheader("📁 Checkpoints")
     entries = list_checkpoints()
     if entries:
         table = [
@@ -1113,17 +1114,17 @@ with tab_results:
         st.dataframe(table, width="stretch", hide_index=True)
     else:
         st.info(
-            "مفيش checkpoints لسه. درّب موديل من تبويب 🚀 تدريب، أو حط checkpoint جاهز "
-            "في `checkpoints/` (Pix2Pix) أو `checkpoints_autoencoder/` (Autoencoder)."
+            "No checkpoints yet. Train a model from the 🚀 Train tab, or place an existing checkpoint "
+            "in `checkpoints/` (Pix2Pix) or `checkpoints_autoencoder/` (Autoencoder)."
         )
 
     st.caption(
-        "لو عندك checkpoint من Kaggle (مثل `checkpoints/manga_colorizer_pix2pix_final.pth`)، "
-        "نزّله وحطه في نفس المسار هنا وهيبان في قوائم الاختيار."
+        "If you have a checkpoint from Kaggle (for example `checkpoints/manga_colorizer_pix2pix_final.pth`), "
+        "download it and place it at the same path here; it will appear in the selection lists."
     )
 
     st.divider()
-    st.subheader("🖼️ آخر النتائج المحفوظة")
+    st.subheader("🖼️ Latest Saved Results")
     image_exts = {".png", ".jpg", ".jpeg", ".webp"}
     gallery_dirs = [
         APP_INFERENCE_DIR,
@@ -1159,7 +1160,7 @@ with tab_results:
     images = images[:18]
 
     if not images:
-        st.info("لسه مفيش صور نتايج محفوظة. أول ما تلون صورة أو تدرّب/تقيّم هتظهر هنا.")
+        st.info("No saved result images yet. Once you colorize an image or run training/evaluation, they will appear here.")
     else:
         cols_per_row = 3
         for start in range(0, len(images), cols_per_row):
