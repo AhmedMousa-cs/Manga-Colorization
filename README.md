@@ -31,6 +31,9 @@ panel into a colorized RGB panel:
 
 > **Baseline included:** [`autoencoder_baseline.ipynb`](autoencoder_baseline.ipynb) trains a simpler
 > Encoder–Decoder autoencoder with L1 loss only, for comparison against the full Pix2Pix pipeline.
+>
+> **Trials included:** [`trials.ipynb`](trials.ipynb) turns the 11 historical versions (`v1`–`v11`) into
+> runnable, controlled experiments executed on a Kaggle Tesla T4.
 
 ---
 
@@ -72,6 +75,39 @@ using the same dataset and streaming loader with a plain Encoder–Decoder autoe
 | **Loss** | L1 pixel loss only | L1 + VGG19 perceptual (Stage 1), then L1 + LSGAN (Stage 2) |
 | **Training** | 10 epochs, single stage | 5 pretraining + 10 adversarial epochs |
 | **Use case** | Fast, stable baseline | Higher-quality colorization with sharper, more vivid results |
+
+---
+
+## 11-Version Trials (`trials.ipynb`)
+
+[`trials.ipynb`](trials.ipynb) turns the 11 historical notebook versions (`v1`–`v11`) into runnable
+code for one controlled benchmark. It was executed on a Kaggle Tesla T4
+([`ahmedmousa44/manga-colorization-trials`](https://www.kaggle.com/code/ahmedmousa44/manga-colorization-trials))
+with a shared budget: **2 epochs over 1,024 training pairs (128 steps)**, seed `42`, and evaluation
+on the same **64 validation pairs** in `[0, 1]` (L1 lower is better, PSNR in dB higher is better).
+
+| Version | Phase | Recipe | Val L1 | Val PSNR (dB) | Time (s) |
+|---|---|---|---:|---:|---:|
+| v1 | Autoencoder | `autoencoder-l1`, `lr=1e-3` | 0.1125 | 14.70 | 22.1 |
+| v2 | UNet | `unet-l1-lr5e-3` | 0.0534 | 21.30 | 122.4 |
+| v3 | UNet | `unet-l1-lr5e-3` (structure fix) | 0.0538 | 21.10 | 124.8 |
+| v4 | UNet | `unet-l1-lr5e-3` (data helpers) | 0.0566 | 20.64 | 125.2 |
+| v5 | UNet | `unet-l1-lr5e-3` (quick-test workflow) | 0.0470 | 21.71 | 124.2 |
+| v6 | UNet + VGG | `unet-vgg-lr2e-4` | **0.0454** | 21.71 | 163.9 |
+| v7 | UNet + VGG | `unet-vgg-lr2e-4` (checkpointing) | 0.0455 | **21.77** | 161.3 |
+| v8 | PatchGAN / GAN | `unet-gan-lp100` | 0.0501 | 21.42 | 219.4 |
+| v9 | PatchGAN / GAN | `unet-gan-lp100` (loss plots) | 0.0523 | 20.85 | 220.5 |
+| v10 | PatchGAN / GAN | `unet-gan-lp120` | 0.0521 | 21.12 | 219.5 |
+| v11 | PatchGAN / GAN | `unet-gan-lp120` (markdown demos) | 0.0499 | 21.36 | 219.0 |
+
+- **Best validation L1:** v6 (UNet + VGG19 perceptual loss), `0.0454`.
+- **Best validation PSNR:** v7 (UNet + VGG19 perceptual loss), `21.77 dB`.
+- **Fastest:** v1 (Autoencoder), `22.1s`.
+- **Duplicates by design:** v3–v5 share v2's recipe, v7 shares v6's, v9 shares v8's, and v11 shares
+  v10's; they differ only in notebook structure, logging/plots or helpers, so small differences are
+  normal T4 run-to-run variance.
+- **Clean reimplementation:** the hardcoded token and duplicate `train_gan_epoch` definition from the
+  historical snapshots were intentionally not reproduced.
 
 ---
 
@@ -209,7 +245,7 @@ Increase the epoch counts and `CACHE_SIZE` for longer runs if GPU time allows.
 ├── requirements-app.txt        # Core requirements + Streamlit
 ├── manga_colorization.ipynb    # Full Pix2Pix training + evaluation + inference notebook
 ├── autoencoder_baseline.ipynb  # L1-only Encoder–Decoder autoencoder baseline
-├── trials.ipynb                # Summary of the 11 reference notebook trials + runnable TRIALS DataFrame
+├── trials.ipynb                # Runnable 11-version benchmark (v1–v11) executed on Kaggle T4
 ├── .gitignore                  # Ignores checkpoints, outputs, caches and secrets
 └── README.md
 ```
@@ -221,10 +257,11 @@ Increase the epoch counts and `CACHE_SIZE` for longer runs if GPU time allows.
 - All three notebooks (`manga_colorization.ipynb`, `autoencoder_baseline.ipynb`, `trials.ipynb`)
   are committed **with their actual executed outputs** so they read directly on GitHub without
   running them first. The two training notebooks contain the full Kaggle GPU runs (training logs,
-  loss curves, sample grids and evaluation results); checkpoints and generated output folders stay
-  out of Git. To stay below GitHub's 10 MB notebook rendering limit, their embedded PNG figures are
-  stored as high-quality JPEG at the original resolution; code, logs, metrics and execution counts
-  are unchanged.
+  loss curves, sample grids and evaluation results); `trials.ipynb` contains the executed 11-trial
+  benchmark (trial logs, results tables, metric charts and prediction grids). Checkpoints and
+  generated output folders stay out of Git. To stay below GitHub's 10 MB notebook rendering limit,
+  their embedded PNG figures are stored as high-quality JPEG at the original resolution; code, logs,
+  metrics and execution counts are unchanged (`trials.ipynb` is ~1.4 MB after compression).
 - **Resuming:** set the checkpoint path and call `load_generator()` (supports both the Stage 1
   `model_state_dict` format and the Stage 2 `generator` format).
 - **Hugging Face upload:** the optional upload cell targets `ahmedmousa44/manga-colorizer` and only
