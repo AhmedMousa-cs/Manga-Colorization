@@ -222,7 +222,9 @@ Increase the epoch counts and `CACHE_SIZE` for longer runs if GPU time allows.
   are committed **with their actual executed outputs** so they read directly on GitHub without
   running them first. The two training notebooks contain the full Kaggle GPU runs (training logs,
   loss curves, sample grids and evaluation results); checkpoints and generated output folders stay
-  out of Git.
+  out of Git. To stay below GitHub's 10 MB notebook rendering limit, their embedded PNG figures are
+  stored as high-quality JPEG at the original resolution; code, logs, metrics and execution counts
+  are unchanged.
 - **Resuming:** set the checkpoint path and call `load_generator()` (supports both the Stage 1
   `model_state_dict` format and the Stage 2 `generator` format).
 - **Hugging Face upload:** the optional upload cell targets `ahmedmousa44/manga-colorizer` and only
