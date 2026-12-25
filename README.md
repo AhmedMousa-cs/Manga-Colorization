@@ -209,6 +209,7 @@ Increase the epoch counts and `CACHE_SIZE` for longer runs if GPU time allows.
 ├── requirements-app.txt        # Core requirements + Streamlit
 ├── manga_colorization.ipynb    # Full Pix2Pix training + evaluation + inference notebook
 ├── autoencoder_baseline.ipynb  # L1-only Encoder–Decoder autoencoder baseline
+├── الترايلز.ipynb              # Summary of the 11 reference notebook trials + runnable TRIALS DataFrame
 ├── .gitignore                  # Ignores checkpoints, outputs, caches and secrets
 └── README.md
 ```
