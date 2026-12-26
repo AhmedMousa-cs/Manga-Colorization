@@ -49,22 +49,45 @@ def save_pil(image: Image.Image, path: Path) -> Path:
     return path
 
 
+def preserve_input_luminance(
+    input_image: Image.Image,
+    colorized_image: Image.Image,
+) -> Image.Image:
+    """Keep the input's CIELAB lightness and take the model's predicted chroma.
+
+    The luminance channel of a B&W manga page carries the line art. Copying it
+    from the input (instead of using the model's slightly blurry L channel)
+    keeps lines crisp while retaining the predicted ``a*``/``b*`` colors.
+    """
+    gray_rgb = input_image.convert("L").convert("RGB")
+    input_lab = gray_rgb.convert("LAB")
+    output_lab = colorized_image.convert("LAB")
+    l_channel = input_lab.getchannel("L")
+    _, a_channel, b_channel = output_lab.split()
+    return Image.merge("LAB", (l_channel, a_channel, b_channel)).convert("RGB")
+
+
 def colorize_pil(
     image: Image.Image,
     model: torch.nn.Module,
     device: torch.device,
     image_size: int = 256,
+    preserve_luminance: bool = True,
 ) -> tuple[Image.Image, Image.Image]:
     """Colorize one image.
 
     Returns ``(input_preview, colorized_output)`` as PIL images at the original
     resolution. The input is converted to grayscale, resized to
     ``image_size x image_size`` for the model, then the output is resized back.
+    With ``preserve_luminance=True`` (default) the output keeps the input's
+    CIELAB lightness channel for sharp line art and takes only the model's
+    predicted chroma.
     """
     rgb = image.convert("RGB")
     original_size = rgb.size
+    gray = rgb.convert("L")
 
-    gray_resized = resize_pair(rgb, image_size).convert("L").convert("RGB")
+    gray_resized = resize_pair(gray, image_size).convert("RGB")
     input_tensor = pil_to_tensor(gray_resized).unsqueeze(0).to(device)
 
     model.eval()
@@ -74,8 +97,10 @@ def colorize_pil(
     output_image = tensor_to_pil(output_tensor, minus_one_to_one=True)
     if output_image.size != original_size:
         output_image = output_image.resize(original_size, resample=BICUBIC)
+    if preserve_luminance:
+        output_image = preserve_input_luminance(gray, output_image)
 
-    input_preview = rgb.convert("L").convert("RGB")
+    input_preview = gray.convert("RGB")
     return input_preview, output_image
 
 

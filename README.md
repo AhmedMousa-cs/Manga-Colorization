@@ -17,17 +17,26 @@ a **UNet generator** with skip connections and a **PatchGAN discriminator**, tra
 The notebook in this repository is an end-to-end pipeline that turns a 256×256 grayscale manga
 panel into a colorized RGB panel:
 
-- **Streaming dataset + RAM cache** — panels are streamed from Hugging Face and resized on the fly,
-  so the full ~21 GB dataset is never downloaded to disk.
-- **Two-stage training**
-  1. **Generator pretraining** with L1 pixel loss + VGG19 perceptual loss.
+- **Full-dataset RAM cache** — all 11,920 pairs are streamed once, resized to 256×256 and kept in RAM
+  as compact `uint8` tensors (~4.7 GB), so the full ~21 GB dataset is never downloaded to disk.
+  A fixed random **1,000-pair validation split** is held out and never trained on.
+- **Two-stage training** (30 pretraining epochs + 8 Pix2Pix epochs over the full training split)
+  1. **Generator pretraining** with L1 pixel loss + ImageNet-normalized VGG19 perceptual loss.
   2. **Pix2Pix adversarial fine-tuning** with a PatchGAN discriminator (LSGAN + weighted L1).
-- **Checkpointing, evaluation and inference** — periodic checkpoints, L1/PSNR evaluation on a fresh
-  stream, single-image and interactive upload demos, and an optional Hugging Face Hub upload helper
-  (default target: `ahmedmousa44/manga-colorizer`).
+- **Stable, efficient training** — mixed precision (AMP) on CUDA, cosine learning-rate decay,
+  gradient clipping and an exponential moving average (EMA) of the generator weights.
+- **Checkpointing, evaluation and inference** — best-validation checkpoints
+  (`pretrained_generator.pth`, `pix2pix_best.pth`, `manga_colorizer_pix2pix_final.pth`),
+  held-out L1/PSNR evaluation, single-image and interactive upload demos, and an optional
+  Hugging Face Hub upload helper (default target: `ahmedmousa44/manga-colorizer`).
+- **Sharp line art at inference** — the demo and the app keep the input's CIELAB luminance
+  channel and take only the model's predicted color (`a*`/`b*`) channels.
 - **GPU-ready** — designed for a Kaggle T4 (or Colab GPU) runtime.
 - **Local Studio app** — a Streamlit UI ([`app.py`](app.py)) to colorize images, train both models,
   evaluate/compare them and browse checkpoints/results without opening a notebook.
+
+> **Latest results:** see [Latest Full-Data Pix2Pix Run](#latest-full-data-pix2pix-run) for the
+> executed Kaggle T4 run (held-out validation metrics, sample grids and training curves).
 
 > **Baseline included:** [`autoencoder_baseline.ipynb`](autoencoder_baseline.ipynb) trains a simpler
 > Encoder–Decoder autoencoder with L1 loss only, for comparison against the full Pix2Pix pipeline.
@@ -46,8 +55,8 @@ panel into a colorized RGB panel:
                  │  dec: 512 → 256 → 128 → 64 (skip connections) │
                  └──────────────────────────────────────────────┘
                                     │
-           Stage 1: L1 + 0.05 × VGG19 perceptual loss
-           Stage 2: 120 × L1 + LSGAN adversarial loss
+           Stage 1: L1 + 0.03 × VGG19 perceptual loss (30 epochs)
+           Stage 2: 120 × L1 + LSGAN adversarial loss (8 epochs)
                                     │
                  ┌──────────────────────────────────────────────┐
                  │  PatchGAN Discriminator (input: B&W + color) │ ───► 30×30 patch scores
@@ -58,9 +67,55 @@ panel into a colorized RGB panel:
 |---|---|
 | **Generator** | UNet, 4 downsampling blocks (`64 → 128 → 256 → 512`), bottleneck `1024`, skip connections, `Tanh` output (~31M parameters) |
 | **Discriminator** | PatchGAN conditioned on the B&W input (6 input channels), 30×30 patch output (~2.8M parameters) |
-| **Losses** | L1 pixel loss, LSGAN adversarial loss, VGG19 perceptual loss (Stage 1) |
-| **Optimizers** | Adam, `lr_G = 2e-4`, `lr_D = 1e-4`, `betas = (0.5, 0.999)` |
+| **Losses** | L1 pixel loss, LSGAN adversarial loss, ImageNet-normalized VGG19 perceptual loss (Stage 1) |
+| **Optimizers** | Adam, `lr_G = 2e-4`, `lr_D = 1e-4`, `betas = (0.5, 0.999)`, cosine LR decay |
+| **Training recipe** | Full training split (10,920 pairs), 30 pretrain + 8 GAN epochs, batch 16, AMP, gradient clipping 5.0, EMA decay 0.999 |
+| **Validation** | 1,000 random held-out pairs (seed 42), never trained on; best validation PSNR selects checkpoints |
 | **Input / Output** | 256×256 RGB (grayscale replicated to 3 channels) → 256×256 RGB in `[-1, 1]` |
+| **Inference** | Raw RGB output for metrics; LAB luminance-preserved output in demos/app for crisp line art |
+
+---
+
+## Latest Full-Data Pix2Pix Run
+
+[`manga_colorization.ipynb`](manga_colorization.ipynb) was executed end-to-end on a Kaggle Tesla T4
+([`ahmedmousa44/manga-colorization-with-pix2pix`](https://www.kaggle.com/code/ahmedmousa44/manga-colorization-with-pix2pix),
+version 2, PyTorch `2.11.0+cu130`, 15.6 GB GPU). Notebook execution took **4h 56m**: streaming and
+caching all 11,920 pairs took 18.2 min, Stage 1 pretraining took 222.4 min (30 epochs), and Stage 2
+Pix2Pix fine-tuning took 55.0 min (8 epochs). The 10,920 training / 1,000 held-out validation split
+(seed `42`) has zero overlap; metrics below are computed on the full 1,000 unseen validation pairs
+from raw model outputs in `[0, 1]` (L1 in `[-1, 1]` is also listed for comparison with older logs).
+
+| Checkpoint | Selected epoch | Val L1 `[0, 1]` | Val L1 `[-1, 1]` | Val PSNR (dB) |
+|---|---:|---:|---:|---:|
+| `pretrained_generator.pth` (Stage 1 best EMA) | 30 | **0.0304** | **0.0609** | **23.15** |
+| `manga_colorizer_pix2pix_final.pth` (Stage 2 best EMA) | 6 | 0.0309 | 0.0618 | 22.89 |
+
+The previous shorter run (5 pretraining + 10 GAN epochs over 1,000-image cache windows, not a true
+held-out split) reported L1 `[-1, 1]` `0.1008` and PSNR `20.20 dB`; converting L1 to `[0, 1]`
+(`0.0504`), the new final model reduces held-out L1 by about **39%** and improves PSNR by
+**+2.69 dB**. Training curves show Stage 1 validation PSNR rising from 21.24 dB (epoch 1) to
+23.15 dB (epoch 30); in Stage 2 the generator GAN loss falls from 0.43 after epoch 2 to 0.34 at
+epoch 8 while discriminator loss stabilizes around 0.22–0.23.
+
+**What visibly improved:** colors are far more vivid and varied than the old washed-out/sepia
+outputs — hair, skin, clothing and backgrounds get distinct colors — and line art stays sharp.
+The validation grid and demo show both the raw model output and the luminance-preserved output;
+the two are nearly identical because the model's own lightness is already clean, so the LAB
+post-process is a safe sharpening option rather than a fix for wrong colors.
+
+**What still needs improvement:** semantic color accuracy is not reliable yet. In some panels the
+model picks a plausible but wrong hue — for example an orange-haired character comes out with blue
+hair, and some warm pink/green/yellow backgrounds shift to blue, purple or teal. GAN fine-tuning
+raised color saturation without beating Stage 1 on pixel metrics (22.89 vs 23.15 dB; best GAN
+validation epoch was 6 of 8).
+Reasonable next adjustments include using the Stage 1 checkpoint when fidelity matters most,
+strengthening/adjusting Stage 2 (lower `LAMBDA_PIXEL`, more GAN epochs, feature-matching or
+perceptual loss during GAN, or stronger/deeper VGG perceptual loss), adding a chroma/LAB loss or
+longer Stage 1 training, and for true semantic correctness moving beyond a patch UNet to
+attention/UNet++/InstanceNorm variants, reference-based or hint-guided colorization, or a
+diffusion-based colorizer. These are optional follow-up experiments; the delivered notebook,
+checkpoint and app all reflect the completed run above.
 
 ---
 
@@ -73,7 +128,7 @@ using the same dataset and streaming loader with a plain Encoder–Decoder autoe
 |---|---|---|
 | **Model** | Encoder–Decoder, no skip connections (~5.5M parameters) | UNet generator (~31M) + PatchGAN discriminator (~2.8M) |
 | **Loss** | L1 pixel loss only | L1 + VGG19 perceptual (Stage 1), then L1 + LSGAN (Stage 2) |
-| **Training** | 10 epochs, single stage | 5 pretraining + 10 adversarial epochs |
+| **Training** | 10 epochs, single stage | 30 pretraining + 8 adversarial epochs, full training split, AMP + EMA |
 | **Use case** | Fast, stable baseline | Higher-quality colorization with sharper, more vivid results |
 
 ---
@@ -115,7 +170,9 @@ on the same **64 validation pairs** in `[0, 1]` (L1 lower is better, PSNR in dB 
 
 - **Source:** [`MichaelP84/manga-colorization-dataset`](https://huggingface.co/datasets/MichaelP84/manga-colorization-dataset)
 - **Content:** 11,920 One Piece manga panels with paired B&W (`bw_image`) and color (`color_image`) images
-- **Loading:** `datasets.load_dataset(..., split="train", streaming=True)`
+- **Loading:** `datasets.load_dataset(..., split="train", streaming=True)`; the notebook streams all
+  pairs once into a compact in-RAM `uint8` cache (~4.7 GB) and separates 10,920 training pairs from
+  1,000 held-out validation pairs with seed `42`
 
 > The dataset contains One Piece manga panels (© Eiichiro Oda / Shueisha) and is intended for
 > research and educational use. Review the dataset card and respect the original copyrights.
@@ -126,7 +183,8 @@ on the same **64 validation pairs** in `[0, 1]` (L1 lower is better, PSNR in dB 
 
 ### Kaggle (recommended)
 
-1. Create a new Kaggle notebook and enable a GPU (`T4`).
+1. Create a new Kaggle notebook and enable a GPU (`T4`). The executed reference run is public at
+   [`ahmedmousa44/manga-colorization-with-pix2pix`](https://www.kaggle.com/code/ahmedmousa44/manga-colorization-with-pix2pix).
 2. Upload `manga_colorization.ipynb` and run all cells.
 3. Checkpoints and visualizations are written under `checkpoints/` and `outputs/` in the working directory.
 
@@ -150,8 +208,11 @@ A CUDA-capable GPU is strongly recommended; training on CPU is possible but very
 ## Local Studio App (Streamlit)
 
 [`app.py`](app.py) is a local web app built on the reusable [`manga_app/`](manga_app) package.
-It uses the same architectures, losses, hyperparameters, checkpoint formats and output folders
-as the notebooks, and works with the Kaggle checkpoint directly.
+It uses the same architectures, losses, checkpoint formats and output folders as the notebooks,
+and works with the Kaggle checkpoint directly. Its Full training preset follows the notebook's
+30 + 8 epoch schedule and normalized VGG19 loss, training from a configurable RAM cache
+(default 1,000 pairs); for the exact full-dataset run (10,920 train / 1,000 held-out validation,
+AMP, cosine LR and EMA) execute `manga_colorization.ipynb` on a GPU.
 
 ```bash
 pip install -r requirements-app.txt
@@ -163,7 +224,7 @@ opens the app at <http://localhost:8501>.
 
 | Tab | What it does |
 |---|---|
-| 🎨 **Colorize** | Upload a B&W (or any) image, pick a checkpoint, colorize it, compare Pix2Pix vs Autoencoder, and download the colored PNG |
+| 🎨 **Colorize** | Upload a B&W (or any) image, pick a checkpoint, colorize it with LAB luminance preservation (sharp line art), compare Pix2Pix vs Autoencoder, and download the colored PNG |
 | 🚀 **Train** | Train Pix2Pix (Stage 1 + Stage 2) or the Autoencoder baseline, with live loss charts, progress bars, sample grids and checkpoints |
 | 📊 **Evaluate & Compare** | Compute L1 loss and PSNR on a separate stream of panels, compare both models, view sample grids and save a JSON report |
 | 📁 **Results & Checkpoints** | List discovered checkpoints and browse saved result grids, loss plots and inference outputs |
@@ -171,22 +232,29 @@ opens the app at <http://localhost:8501>.
 **Using the Kaggle checkpoint.** Checkpoints are discovered automatically from
 `checkpoints/` (Pix2Pix / pretraining) and `checkpoints_autoencoder/` (Autoencoder). Put the file
 downloaded from the Kaggle run at `checkpoints/manga_colorizer_pix2pix_final.pth` (a manual path
-can also be typed in the checkpoint selector). Checkpoints and outputs are git-ignored and are not
-committed to the repository.
+can also be typed in the checkpoint selector). The lightweight final checkpoint stores the
+generator weights under `generator` together with `metrics`, `history` and `config`; the loader
+also accepts Stage 1 `model_state_dict` and older full Pix2Pix checkpoint formats. Checkpoints
+and outputs are git-ignored and are not committed to the repository.
 
 **Quick test vs Full training.** The app defaults to a **Quick test** preset so everything can be
 verified on a CPU in seconds:
 
-| | Quick test | Full (notebook settings) |
+| | Quick test | Full training |
 |---|---|---|
-| **Pix2Pix** | 1 pretrain + 1 GAN epoch, batch 2, cache 8, 1 batch/epoch, VGG disabled | 5 pretrain + 10 GAN epochs, batch 16, cache 1000, all batches, `VGG_WEIGHT=0.05` |
+| **Pix2Pix** | 1 pretrain + 1 GAN epoch, batch 2, cache 8, 1 batch/epoch, VGG disabled | 30 pretrain + 8 GAN epochs, batch 16, cache 1000 (configurable), all batches, `VGG_WEIGHT=0.03` (ImageNet-normalized VGG19) |
 | **Autoencoder** | 2 epochs, batch 4, cache 16, 2 batches/epoch | 10 epochs, batch 16, cache 1000, all batches |
 | **Evaluation** | 16 images, batch 8, 2 batches | 200 images, batch 16, up to 20 batches |
 | **Data source** | Hugging Face **rows API** (small JSON pages + images, ready in seconds) | Classic `datasets` **streaming** (same as notebooks; waits for a ~500 MB parquet shard) |
 
 - Quick test is a pipeline smoke test, **not** a quality run — use Full training on a GPU for real
-  results. The source selector lets you mix presets (for example, Full settings with the rows API).
+  results, or run the full-dataset notebook. The source selector lets you mix presets (for example, Full settings with the rows API).
 - Full Pix2Pix training downloads the pretrained VGG19 weights on first use (handled by `torchvision`).
+  The app's Full preset trains from its RAM cache, so increase the cache size if you want more
+  unique pairs per epoch; the flagship 10,920/1,000 held-out split lives in the notebook.
+- For crisp line art, **Colorize** returns the final image with the input's LAB luminance channel
+  and the model's predicted color channels (this applies to both models); evaluation and sample
+  grids still report raw model outputs for honest L1/PSNR numbers.
 - Before a new run overwrites `manga_colorizer_pix2pix_final.pth` or `autoencoder_final.pth`, the app
   copies the existing file to `checkpoints/_backups/` or `checkpoints_autoencoder/_backups/`
   (backups are hidden from the checkpoint lists but can be loaded via the manual path field).
@@ -201,14 +269,14 @@ verified on a CPU in seconds:
 
 | Section | What it does |
 |---|---|
-| 1. Setup | Installs `datasets` / `huggingface_hub`, imports libraries, selects GPU |
-| 2. Configuration | Dataset, image size, batch size, epochs, learning rates and loss weights in one place |
-| 3. Dataset | `MangaColorizationDataset` (streaming + RAM cache), preview of examples, `DataLoader` |
+| 1. Setup | Installs `datasets` / `huggingface_hub` if missing, imports libraries, selects GPU |
+| 2. Configuration | Dataset, full RAM cache size, validation split, epochs, learning rates and loss weights in one place |
+| 3. Dataset | Streams all 11,920 pairs once into a compact `uint8` RAM cache, sets aside 1,000 held-out validation pairs, previews examples and builds `DataLoader`s |
 | 4. Model architecture | `UNet` generator and `PatchGANDiscriminator` |
-| 5. Losses & optimizers | `VGGPerceptualLoss`, L1, LSGAN, Adam optimizers |
-| 6. Training | Stage 1 pretraining, Stage 2 Pix2Pix fine-tuning, checkpointing, loss plots and visualizations |
-| 7. Evaluation | L1 loss and PSNR on a fresh stream of panels |
-| 8. Inference demo | Load a checkpoint and colorize an image path or an uploaded file |
+| 5. Losses & criterion | ImageNet-normalized `VGGPerceptualLoss`, L1, LSGAN |
+| 6. Training | Stage 1 pretraining (30 epochs) and Stage 2 Pix2Pix fine-tuning (8 epochs) with AMP, cosine LR, gradient clipping, EMA and best-validation checkpoints |
+| 7. Evaluation | Held-out L1 and PSNR for Stage 1 and final Stage 2, plus a raw vs luminance-preserved prediction grid |
+| 8. Inference demo | Load the final checkpoint and colorize an image path or an uploaded file with luminance-preserving output |
 | 9. Export | Optional upload of the final checkpoint to the Hugging Face Hub |
 
 ### Key configuration
@@ -217,14 +285,20 @@ verified on a CPU in seconds:
 |---|---|---|
 | `IMAGE_SIZE` | `256` | Square resize applied to inputs and targets |
 | `BATCH_SIZE` | `16` | Training batch size |
-| `CACHE_SIZE` | `1000` | Number of image pairs kept in RAM per cache refresh |
-| `PRETRAIN_EPOCHS` | `5` | Stage 1 epochs (L1 + perceptual loss) |
-| `GAN_EPOCHS` | `10` | Stage 2 epochs (Pix2Pix adversarial training) |
-| `LR_G` / `LR_D` | `2e-4` / `1e-4` | Generator / discriminator learning rates |
+| `TOTAL_SAMPLES` | `11920` | Pairs streamed once into the compact `uint8` RAM cache (~4.7 GB) |
+| `VAL_SAMPLES` | `1000` | Random held-out validation pairs (never trained on) |
+| `SEED` | `42` | Seed for the split and training reproducibility |
+| `PRETRAIN_EPOCHS` | `30` | Stage 1 epochs (L1 + perceptual loss) |
+| `GAN_EPOCHS` | `8` | Stage 2 epochs (Pix2Pix adversarial training) |
+| `LR_G` / `LR_D` | `2e-4` / `1e-4` | Generator / discriminator learning rates (cosine decay) |
 | `LAMBDA_PIXEL` / `LAMBDA_GAN` | `120` / `1` | Loss weights for Stage 2 |
-| `VGG_WEIGHT` | `0.05` | Perceptual loss weight for Stage 1 |
+| `VGG_WEIGHT` | `0.03` | Weight of the ImageNet-normalized VGG19 perceptual loss in Stage 1 |
+| `EMA_DECAY` | `0.999` | Generator weight EMA decay (with warmup); EMA weights are validated and saved |
+| `USE_AMP` | `True` | Mixed-precision training when CUDA is available |
+| `GRAD_CLIP` | `5.0` | Gradient-norm clipping for both stages |
 
-Increase the epoch counts and `CACHE_SIZE` for longer runs if GPU time allows.
+The previous shorter run (5 pretraining + 10 GAN epochs over 1,000-image cache windows) is
+superseded by this full-data recipe; see [Latest Full-Data Pix2Pix Run](#latest-full-data-pix2pix-run).
 
 ---
 
@@ -262,12 +336,21 @@ Increase the epoch counts and `CACHE_SIZE` for longer runs if GPU time allows.
   generated output folders stay out of Git. To stay below GitHub's 10 MB notebook rendering limit,
   their embedded PNG figures are stored as high-quality JPEG at the original resolution; code, logs,
   metrics and execution counts are unchanged (`trials.ipynb` is ~1.4 MB after compression).
+- **Checkpoints:** the final checkpoint (`manga_colorizer_pix2pix_final.pth`) is lean: generator
+  weights under `generator` plus `history`, `metrics` and `config`. `pretrained_generator.pth`
+  stores the best Stage 1 EMA weights under `model_state_dict`; `pix2pix_best.pth` stores the best
+  Stage 2 EMA weights. All live under `checkpoints/` (ignored by Git).
 - **Resuming:** set the checkpoint path and call `load_generator()` (supports both the Stage 1
   `model_state_dict` format and the Stage 2 `generator` format).
+- **Luminance-preserved inference:** `preserve_input_luminance()` (notebook) and
+  `preserve_input_luminance()` in [`manga_app/imaging.py`](manga_app/imaging.py) convert the input
+  and model output to CIELAB, keep the input `L*` channel and merge it with the predicted `a*`/`b*`
+  channels. This keeps line art crisp; raw outputs are still used for L1/PSNR.
 - **Hugging Face upload:** the optional upload cell targets `ahmedmousa44/manga-colorizer` and only
   runs when `HF_TOKEN` is available (environment variable or a Kaggle notebook secret); otherwise it
   skips safely. **Never hardcode tokens in a notebook.**
-- **Improving color quality:** train longer, tune the L1/adversarial weights, try attention or
-  UNet++ generators, replace BatchNorm with InstanceNorm, or use patch-based full-resolution training.
+- **Improving color quality further:** tune the L1/adversarial/VGG weights, try attention or
+  UNet++ generators, replace BatchNorm with InstanceNorm, or train at higher resolution with
+  patch-based discrimination.
 - **Beyond PSNR/L1:** add FID, a color-consistency metric, or a human preference study for a fuller
   evaluation of colorization quality.

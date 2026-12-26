@@ -32,15 +32,19 @@ DEFAULT_SEED = 42
 DEFAULT_EVAL_SEED = 123
 
 AUTOENCODER_EPOCHS = 10
-PRETRAIN_EPOCHS = 5
-GAN_EPOCHS = 10
+
+# Full training defaults aligned with manga_colorization.ipynb. The app trains
+# from a configurable RAM cache (DEFAULT_CACHE_SIZE pairs), while the notebook
+# keeps all 11,920 pairs in RAM and holds out 1,000 for validation.
+PRETRAIN_EPOCHS = 30
+GAN_EPOCHS = 8
 
 LR_AE = 2e-4
 LR_G = 2e-4
 LR_D = 1e-4
 LAMBDA_PIXEL = 120.0
 LAMBDA_GAN = 1.0
-VGG_WEIGHT = 0.05
+VGG_WEIGHT = 0.03  # ImageNet-normalized VGG19 perceptual loss weight
 
 
 def ensure_directories() -> None:

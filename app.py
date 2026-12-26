@@ -619,7 +619,11 @@ tab_color, tab_train, tab_eval, tab_results = st.tabs(
 # ------------------------------- Colorize ----------------------------------
 with tab_color:
     st.subheader("🎨 Colorize a Manga Page")
-    st.caption("Upload an image (B&W or any image) and choose the checkpoint you want to try.")
+    st.caption(
+        "Upload an image (B&W or any image) and choose the checkpoint you want to try. "
+        "For crisp manga line art, the final output keeps the input's LAB luminance and takes the model's color channels. "
+        "Evaluation metrics still use raw model outputs."
+    )
 
     color_mode = st.radio(
         "Model",
@@ -824,7 +828,8 @@ with tab_train:
             else:
                 vgg_note = (
                     "Stage 1 uses VGG19 perceptual loss (the first run may download the VGG19 weights) "
-                    "— same settings as the notebook."
+                    "— same epochs, batch and VGG weight as the notebook; cache size is configurable here. "
+                    "The flagship full-dataset run (30 + 8 epochs, 1,000 held-out validation pairs) is in manga_colorization.ipynb."
                 )
             st.caption(f"Fixed image size: {IMAGE_SIZE}×{IMAGE_SIZE}. {vgg_note}")
             submitted = st.form_submit_button("🚀 Start Pix2Pix Training", type="primary")

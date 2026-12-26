@@ -26,7 +26,12 @@ CHECKPOINT_EXTENSIONS = {".pth", ".pt", ".ckpt"}
 # ---------------------------------------------------------------------------
 
 class VGGPerceptualLoss(nn.Module):
-    """MSE between VGG19 features (first 16 layers) of prediction and target."""
+    """MSE between ImageNet-normalized VGG19 features (first 16 layers).
+
+    The generator output and targets are in ``[-1, 1]``; they are converted to
+    ``[0, 1]`` and normalized with the ImageNet mean/std before entering VGG19,
+    matching the training notebook.
+    """
 
     def __init__(self, device):
         super().__init__()
@@ -46,11 +51,16 @@ class VGGPerceptualLoss(nn.Module):
         self.slice = nn.Sequential(*list(vgg.children())[:16]).eval()
         for param in self.slice.parameters():
             param.requires_grad = False
+        self.register_buffer("imagenet_mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+        self.register_buffer("imagenet_std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
         self.to(device)
 
     def forward(self, input, target):
-        input_features = self.slice(input)
-        target_features = self.slice(target)
+        # Model tensors are in [-1, 1]; convert to [0, 1] then ImageNet-normalize for VGG.
+        input_norm = ((input * 0.5 + 0.5) - self.imagenet_mean) / self.imagenet_std
+        target_norm = ((target * 0.5 + 0.5) - self.imagenet_mean) / self.imagenet_std
+        input_features = self.slice(input_norm)
+        target_features = self.slice(target_norm)
         return F.mse_loss(input_features, target_features)
 
 
