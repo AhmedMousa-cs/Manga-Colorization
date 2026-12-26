@@ -1224,7 +1224,9 @@ with tab_results:
 
     st.caption(
         "If you have a checkpoint from Kaggle (for example `checkpoints/manga_colorizer_pix2pix_final.pth`), "
-        "download it and place it at the same path here; it will appear in the selection lists."
+        "download it and place it at the same path here; it will appear in the selection lists. "
+        "Hint-guided checkpoints (for example `checkpoints/manga_colorizer_hint_final.pth`, 7 input channels) "
+        "are detected automatically and unlock the optional color-hint canvas in the Colorize tab."
     )
 
     st.divider()
