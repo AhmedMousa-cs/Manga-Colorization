@@ -8,13 +8,14 @@ a **UNet generator** with skip connections and a **PatchGAN discriminator**, tra
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.x-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/)
 [![Jupyter](https://img.shields.io/badge/Jupyter-Notebook-F37626?logo=jupyter&logoColor=white)](manga_colorization.ipynb)
+[![Hint-Guided](https://img.shields.io/badge/Notebook-Hint--Guided%20Colorization-ff7a00?logo=jupyter&logoColor=white)](hint_colorization.ipynb)
 [![Dataset](https://img.shields.io/badge/Dataset-Hugging%20Face-FFD21E?logo=huggingface&logoColor=black)](https://huggingface.co/datasets/MichaelP84/manga-colorization-dataset)
 
 ---
 
 ## Overview
 
-The notebook in this repository is an end-to-end pipeline that turns a 256×256 grayscale manga
+`manga_colorization.ipynb` is an end-to-end pipeline that turns a 256×256 grayscale manga
 panel into a colorized RGB panel:
 
 - **Full-dataset RAM cache** — all 11,920 pairs are streamed once, resized to 256×256 and kept in RAM
@@ -31,12 +32,18 @@ panel into a colorized RGB panel:
   Hugging Face Hub upload helper (default target: `ahmedmousa44/manga-colorizer`).
 - **Sharp line art at inference** — the demo and the app keep the input's CIELAB luminance
   channel and take only the model's predicted color (`a*`/`b*`) channels.
+- **Hint-guided colorization (fix for wrong hues)** — [`hint_colorization.ipynb`](hint_colorization.ipynb)
+  fine-tunes the Stage 1 generator into a 7-channel `HintUNet` that accepts optional user color hints
+  (a few painted dabs), so ambiguous colors such as hair or backgrounds can be steered directly.
+  The Streamlit app detects hint checkpoints automatically and shows a brush canvas.
 - **GPU-ready** — designed for a Kaggle T4 (or Colab GPU) runtime.
 - **Local Studio app** — a Streamlit UI ([`app.py`](app.py)) to colorize images, train both models,
   evaluate/compare them and browse checkpoints/results without opening a notebook.
 
 > **Latest results:** see [Latest Full-Data Pix2Pix Run](#latest-full-data-pix2pix-run) for the
-> executed Kaggle T4 run (held-out validation metrics, sample grids and training curves).
+> executed Kaggle T4 run (held-out validation metrics, sample grids and training curves), and
+> [Hint-Guided Colorization](#hint-guided-colorization-fixing-wrong-hues) for the hint-following
+> fine-tune that fixes ambiguous hues (`hint_colorization.ipynb`, executed on Kaggle T4).
 
 > **Baseline included:** [`autoencoder_baseline.ipynb`](autoencoder_baseline.ipynb) trains a simpler
 > Encoder–Decoder autoencoder with L1 loss only, for comparison against the full Pix2Pix pipeline.
@@ -114,8 +121,87 @@ strengthening/adjusting Stage 2 (lower `LAMBDA_PIXEL`, more GAN epochs, feature-
 perceptual loss during GAN, or stronger/deeper VGG perceptual loss), adding a chroma/LAB loss or
 longer Stage 1 training, and for true semantic correctness moving beyond a patch UNet to
 attention/UNet++/InstanceNorm variants, reference-based or hint-guided colorization, or a
-diffusion-based colorizer. These are optional follow-up experiments; the delivered notebook,
-checkpoint and app all reflect the completed run above.
+diffusion-based colorizer. The delivered notebook, checkpoint and app all reflect the completed
+run above.
+
+**Follow-up implemented:** the hint-guided fine-tune below adds direct user control over ambiguous
+hues while keeping (and slightly improving) automatic no-hint quality — see
+[Hint-Guided Colorization](#hint-guided-colorization-fixing-wrong-hues).
+
+---
+
+## Hint-Guided Colorization (Fixing Wrong Hues)
+
+Automatic colorization is inherently ambiguous on grayscale manga: the same shading can correspond
+to many plausible hues, so the model sometimes picks a wrong one (for example orange hair rendered
+blue, or warm backgrounds shifted to blue/purple/teal). [`hint_colorization.ipynb`](hint_colorization.ipynb)
+fixes this by fine-tuning the Stage 1 generator into a **hint-conditioned UNet** that accepts
+optional color hints painted by the user, while still supporting fully automatic mode.
+
+| | |
+|---|---|
+| **Base checkpoint** | Stage 1 best EMA generator (`pretrained_generator.pth`, epoch 30) — the strongest automatic checkpoint from the run above |
+| **Generator** | `HintUNet`: the same UNet with **7 input channels** — grayscale RGB (3) + hint RGB (3) + hint mask (1) |
+| **Initialization** | 3-channel weights copied from Stage 1; the 4 new hint channels start at **zero**, so at initialization `HintUNet(no hints)` is numerically identical to Stage 1 (`max diff = 0.00e+00`) |
+| **Hint simulation** | 1–8 random filled ellipses per training image, colored with the ground-truth pixels under them; **15% of images get no hints** to preserve automatic mode |
+| **Fine-tuning** | 10 epochs (10,920 train / 1,000 held-out pairs, seed 42), L1 + `0.03` × ImageNet-normalized VGG19 loss, Adam `lr 2e-4 → 1e-5` cosine, `betas (0.5, 0.999)`, batch 16, AMP, gradient clipping 5.0, EMA 0.999 |
+| **Selection** | Best EMA checkpoint by held-out PSNR with **5 oracle hints** (ephemeral `hint_best.pth`); no-hint PSNR/L1 tracked every epoch |
+| **Executed run** | [`ahmedmousa44/manga-colorization-with-color-hints`](https://www.kaggle.com/code/ahmedmousa44/manga-colorization-with-color-hints) — Kaggle Tesla T4 (15.6 GB), PyTorch `2.11.0+cu130`; ~20 min dataset cache + **71.2 min** fine-tuning; best epoch **9** |
+| **Shipped checkpoint** | `checkpoints/manga_colorizer_hint_final.pth` (git-ignored, ~118.5 MB) |
+
+### Held-out results
+
+Metrics on the full **1,000 unseen validation pairs** from raw model outputs in `[0, 1]`
+(same split and evaluation code as the main run). Hints are **oracle hints**: random ellipses
+colored with the ground-truth pixels underneath them, which simulates user-painted dabs.
+
+| Model / hint budget | Hint coverage | Val L1 `[0, 1]` | Val PSNR (dB) |
+|---|---:|---:|---:|
+| Stage 1 baseline (no hints) | – | 0.0304 | 23.15 |
+| `HintUNet` (no hints — automatic mode) | – | **0.0298** | **23.34** |
+| `HintUNet` + 1 oracle hint | 1.6% | 0.0289 | 23.54 |
+| `HintUNet` + 3 oracle hints | 4.7% | 0.0275 | 23.91 |
+| `HintUNet` + 6 oracle hints | 9.3% | **0.0254** | **24.42** |
+| `HintUNet` + 5 oracle hints (checkpoint-selection budget) | 7.5% | 0.0262 | 24.27 |
+
+- **Hints are effective:** with just 1 hint (~1.6% of pixels) PSNR rises `+0.38 dB`; with 6 hints
+  (~9.3% coverage) it reaches **24.42 dB**, i.e. **+1.27 dB** and **-16.4% L1** over the Stage 1
+  baseline (`0.0254` vs `0.0304`).
+- **Automatic mode is not sacrificed:** with an empty hint map the fine-tuned checkpoint scores
+  23.34 dB / 0.0298, slightly **better** than Stage 1 (23.15 dB / 0.0304) and Stage 2 (22.89 dB /
+  0.0309). Fine-tuning with a 15% no-hint probability kept the automatic path strong.
+- **Progression:** hinted PSNR rose from 23.44 dB after epoch 1 to 24.27 dB at epoch 9; no-hint PSNR
+  stayed between 22.96 and 23.34 dB across all 10 epochs. The executed notebook contains the
+  per-epoch logs, loss/validation curves, sample grids and the final held-out visual grid
+  (input / oracle hints / automatic / guided / ground truth), showing wrong hues corrected without
+  broken line art.
+
+### Using hint-guided colorization
+
+- **In the Streamlit app:** install `checkpoints/manga_colorizer_hint_final.pth` (downloaded from
+  the Kaggle run above) in `checkpoints/`. The app detects 7-channel checkpoints automatically:
+  choose the hint checkpoint in the **Colorize** tab, upload a panel, pick a hint color and brush
+  size, paint a few dabs on the canvas, then click **Colorize Image**. Leave the canvas empty for
+  automatic mode; **Compare Both** applies hints to Pix2Pix only (the Autoencoder ignores them).
+- **In Python / the notebook:** a hint map is a normal RGBA `PIL.Image` where `alpha > 0.5` marks a
+  hinted pixel and transparent pixels mean "no hint". In the notebook, section 9 shows
+  `colorize_with_hints(image, hint_map, generator, device)`; in the app package,
+  `colorize_pil(image, model, device, hint_map=hint_map)` handles both `UNet` and `HintUNet`
+  checkpoints (`HintUNet` is selected automatically by `load_model_for_inference`).
+- **Re-running the notebook on Kaggle:** create a notebook with GPU + internet, attach a dataset
+  containing `pretrained_generator.pth` (for example the Stage 1 checkpoint dataset used by the
+  executed run), upload `hint_colorization.ipynb`, and run all cells. It writes
+  `checkpoints/manga_colorizer_hint_final.pth`, `outputs/training_metrics.json`,
+  `outputs/visualizations/` and `outputs/demo/` (the executed run writes ~4.7 GB of dataset pairs to
+  RAM first, about 20 minutes on Kaggle).
+
+**Limitations:** hints only help when the user paints them; automatic mode still has the usual
+semantic ambiguity. The reported numbers use oracle hints (ground-truth-colored ellipses), while
+the app paints one color per stroke, so real-user gains depend on where and how carefully dabs are
+placed. Hint shapes in training are ellipses with base radii of `1.5%–14%` of the image width
+(scaled `0.7–1.5×` independently per axis) and outputs are still 256×256 internally, so very thin
+or high-resolution details are limited. Larger or varied hint shapes, chroma/GAN losses during hint
+fine-tuning, longer training, or a diffusion-based colorizer are natural next steps.
 
 ---
 
@@ -187,6 +273,9 @@ on the same **64 validation pairs** in `[0, 1]` (L1 lower is better, PSNR in dB 
    [`ahmedmousa44/manga-colorization-with-pix2pix`](https://www.kaggle.com/code/ahmedmousa44/manga-colorization-with-pix2pix).
 2. Upload `manga_colorization.ipynb` and run all cells.
 3. Checkpoints and visualizations are written under `checkpoints/` and `outputs/` in the working directory.
+4. For hint-guided colorization, open [`manga_colorization-with-color-hints`](https://www.kaggle.com/code/ahmedmousa44/manga-colorization-with-color-hints)
+   (or upload `hint_colorization.ipynb`), attach a dataset containing `pretrained_generator.pth`,
+   and run all cells.
 
 ### Google Colab
 
@@ -224,18 +313,28 @@ opens the app at <http://localhost:8501>.
 
 | Tab | What it does |
 |---|---|
-| 🎨 **Colorize** | Upload a B&W (or any) image, pick a checkpoint, colorize it with LAB luminance preservation (sharp line art), compare Pix2Pix vs Autoencoder, and download the colored PNG |
+| 🎨 **Colorize** | Upload a B&W (or any) image, pick a checkpoint, colorize it with LAB luminance preservation (sharp line art), paint optional color hints when a hint-guided checkpoint is selected, compare Pix2Pix vs Autoencoder, and download the colored PNG |
 | 🚀 **Train** | Train Pix2Pix (Stage 1 + Stage 2) or the Autoencoder baseline, with live loss charts, progress bars, sample grids and checkpoints |
 | 📊 **Evaluate & Compare** | Compute L1 loss and PSNR on a separate stream of panels, compare both models, view sample grids and save a JSON report |
 | 📁 **Results & Checkpoints** | List discovered checkpoints and browse saved result grids, loss plots and inference outputs |
 
 **Using the Kaggle checkpoint.** Checkpoints are discovered automatically from
-`checkpoints/` (Pix2Pix / pretraining) and `checkpoints_autoencoder/` (Autoencoder). Put the file
-downloaded from the Kaggle run at `checkpoints/manga_colorizer_pix2pix_final.pth` (a manual path
-can also be typed in the checkpoint selector). The lightweight final checkpoint stores the
-generator weights under `generator` together with `metrics`, `history` and `config`; the loader
-also accepts Stage 1 `model_state_dict` and older full Pix2Pix checkpoint formats. Checkpoints
-and outputs are git-ignored and are not committed to the repository.
+`checkpoints/` (Pix2Pix / pretraining / hint-guided) and `checkpoints_autoencoder/` (Autoencoder).
+Put the file downloaded from the Kaggle run at `checkpoints/manga_colorizer_pix2pix_final.pth` and,
+for hint-guided colorization, `checkpoints/manga_colorizer_hint_final.pth` (a manual path can also
+be typed in the checkpoint selector). The lightweight final checkpoints store the generator weights
+under `generator` together with `metrics`, `history` and `config`; the loader also accepts Stage 1
+`model_state_dict` and older full Pix2Pix checkpoint formats, and detects a 7-channel hint-guided
+generator automatically. Checkpoints and outputs are git-ignored and are not committed to the
+repository.
+
+**Color hints in the app.** The Colorize tab checks the selected checkpoint's first convolution:
+if it expects 7 input channels (`HintUNet`), it shows a **Hint color** picker, a **Brush size**
+slider and a square canvas ([`manga_app/hint_canvas/index.html`](manga_app/hint_canvas/index.html),
+a local Streamlit component with Undo/Clear). Paint a few dabs, then colorize; leaving the canvas
+empty runs the same checkpoint in automatic mode. Changing the uploaded image resets the strokes.
+In **Compare Both**, hints guide Pix2Pix while the Autoencoder ignores them. Plain 3-channel
+Pix2Pix checkpoints keep the original UI with no canvas.
 
 **Quick test vs Full training.** The app defaults to a **Quick test** preset so everything can be
 verified on a CPU in seconds:
@@ -255,6 +354,9 @@ verified on a CPU in seconds:
 - For crisp line art, **Colorize** returns the final image with the input's LAB luminance channel
   and the model's predicted color channels (this applies to both models); evaluation and sample
   grids still report raw model outputs for honest L1/PSNR numbers.
+- Hint-guided colorization uses the same luminance-preserving post-process after the 7-channel
+  `HintUNet` forward pass; hint RGB is converted to `[-1, 1]` and multiplied by the stroke mask,
+  matching the training tensor layout (`grayscale RGB + hint RGB × mask + mask`).
 - Before a new run overwrites `manga_colorizer_pix2pix_final.pth` or `autoencoder_final.pth`, the app
   copies the existing file to `checkpoints/_backups/` or `checkpoints_autoencoder/_backups/`
   (backups are hidden from the checkpoint lists but can be loaded via the manual path field).
@@ -300,24 +402,53 @@ verified on a CPU in seconds:
 The previous shorter run (5 pretraining + 10 GAN epochs over 1,000-image cache windows) is
 superseded by this full-data recipe; see [Latest Full-Data Pix2Pix Run](#latest-full-data-pix2pix-run).
 
+### Hint-guided notebook (`hint_colorization.ipynb`)
+
+This notebook documents the [hint-guided fine-tune](#hint-guided-colorization-fixing-wrong-hues)
+end to end and is committed with its executed Kaggle T4 outputs.
+
+| Section | What it does |
+|---|---|
+| 1. Setup | Ensures `datasets` / `huggingface_hub` are available, imports libraries, selects GPU |
+| 2. Configuration | Dataset, split, hint sampling, fine-tuning hyperparameters and auto-discovery of `pretrained_generator.pth` under `/kaggle/input` |
+| 3. Dataset | Same full RAM cache and 10,920 train / 1,000 held-out split (seed 42) as the main notebook |
+| 4. Color hints | Random ellipse hint sampler (`sample_hint_mask`, `build_hint_inputs`), hint overlay preview and coverage stats |
+| 5. Model | `UNet` + `HintUNet` (7 input channels) initialized from Stage 1 with zeroed hint channels; zero-hint sanity check |
+| 6. Losses & fine-tuning helpers | VGG19 perceptual loss, EMA, hint-aware train/eval loops, 5-column hint grids and loss/validation curves |
+| 7. Hint fine-tuning | 10 epochs with per-epoch automatic + hinted validation; best EMA weights by hinted PSNR saved as `hint_best.pth` |
+| 8. Held-out evaluation | 0/1/3/6-hint held-out table, `manga_colorizer_hint_final.pth`, `training_metrics.json` and the final hint grid |
+| 9. Inference with an RGBA hint map | `colorize_with_hints(image, hint_map, ...)` demo that saves an RGBA hint map and its guided output |
+
+| Parameter | Value | Description |
+|---|---|---|
+| `HINT_EPOCHS` | `10` | Fine-tuning epochs starting from the Stage 1 best EMA generator |
+| `LR` / `LR_MIN` | `2e-4` / `1e-5` | Peak cosine-annealed learning rate and minimum |
+| `VGG_WEIGHT` | `0.03` | ImageNet-normalized VGG19 perceptual loss weight |
+| `NO_HINT_PROB` | `0.15` | Fraction of training images with all-zero hints (preserves automatic mode) |
+| `MAX_STROKES` | `8` | Maximum random ellipse dabs per training image (1–8) |
+| `VAL_HINT_STROKES` | `5` | Oracle hint budget used for validation and checkpoint selection |
+| `HINT_SEED` | `2026` | Fixed seed for deterministic validation hints |
+
 ---
 
 ## Repository Structure
 
 ```text
 .
-├── app.py                      # Local Streamlit Studio app (colorize / train / evaluate / results)
+├── app.py                      # Local Streamlit Studio app (colorize + hint canvas / train / evaluate / results)
 ├── manga_app/                  # Reusable app package
 │   ├── config.py               # Paths, defaults, device selection
-│   ├── models.py               # UNet, PatchGAN, Autoencoder
+│   ├── models.py               # UNet, HintUNet (7-channel hint-guided UNet), PatchGAN, Autoencoder
 │   ├── data.py                 # Streaming dataset, rows API source, RAM cache, DataLoader
-│   ├── training.py             # Losses, train/eval loops, checkpoint save/load/backup
-│   ├── imaging.py              # PIL/tensor helpers, inference, sample grids, loss plots
-│   └── inference.py            # Checkpoint loading for colorization
+│   ├── training.py             # Losses, train/eval loops, checkpoint save/load/backup, hint detection
+│   ├── imaging.py              # PIL/tensor helpers, hint stroke rasterization, inference, grids, plots
+│   ├── inference.py            # Checkpoint loading (auto-detects 3- or 7-channel generators)
+│   └── hint_canvas/index.html  # Streamlit custom component: brush canvas for painting color hints
 ├── run_app.bat                 # Windows launcher for the Streamlit app
 ├── requirements.txt            # Core notebook/app dependencies
 ├── requirements-app.txt        # Core requirements + Streamlit
 ├── manga_colorization.ipynb    # Full Pix2Pix training + evaluation + inference notebook
+├── hint_colorization.ipynb     # Hint-guided fine-tuning (7-channel HintUNet) with executed Kaggle outputs
 ├── autoencoder_baseline.ipynb  # L1-only Encoder–Decoder autoencoder baseline
 ├── trials.ipynb                # Runnable 11-version benchmark (v1–v11) executed on Kaggle T4
 ├── .gitignore                  # Ignores checkpoints, outputs, caches and secrets
@@ -328,18 +459,28 @@ superseded by this full-data recipe; see [Latest Full-Data Pix2Pix Run](#latest-
 
 ## Notes & Next Steps
 
-- All three notebooks (`manga_colorization.ipynb`, `autoencoder_baseline.ipynb`, `trials.ipynb`)
-  are committed **with their actual executed outputs** so they read directly on GitHub without
-  running them first. The two training notebooks contain the full Kaggle GPU runs (training logs,
-  loss curves, sample grids and evaluation results); `trials.ipynb` contains the executed 11-trial
-  benchmark (trial logs, results tables, metric charts and prediction grids). Checkpoints and
-  generated output folders stay out of Git. To stay below GitHub's 10 MB notebook rendering limit,
-  their embedded PNG figures are stored as high-quality JPEG at the original resolution; code, logs,
-  metrics and execution counts are unchanged (`trials.ipynb` is ~1.4 MB after compression).
-- **Checkpoints:** the final checkpoint (`manga_colorizer_pix2pix_final.pth`) is lean: generator
-  weights under `generator` plus `history`, `metrics` and `config`. `pretrained_generator.pth`
-  stores the best Stage 1 EMA weights under `model_state_dict`; `pix2pix_best.pth` stores the best
-  Stage 2 EMA weights. All live under `checkpoints/` (ignored by Git).
+- All four notebooks (`manga_colorization.ipynb`, `hint_colorization.ipynb`,
+  `autoencoder_baseline.ipynb`, `trials.ipynb`) are committed **with their actual executed outputs**
+  so they read directly on GitHub without running them first. The training notebooks contain the
+  full Kaggle GPU runs (training logs, loss curves, sample grids and evaluation results);
+  `trials.ipynb` contains the executed 11-trial benchmark (trial logs, results tables, metric charts
+  and prediction grids). Checkpoints and generated output folders stay out of Git. To stay below
+  GitHub's 10 MB notebook rendering limit, their embedded PNG figures are stored as high-quality
+  JPEG at the original resolution; code, logs, metrics and execution counts are unchanged
+  (`manga_colorization.ipynb` ~4.4 MB, `hint_colorization.ipynb` ~3.8 MB, `trials.ipynb` ~1.4 MB
+  after compression).
+- **Checkpoints:** the final checkpoints are lean: generator weights under `generator` plus
+  `history`, `metrics` and `config`. `manga_colorizer_pix2pix_final.pth` is the Stage 2 Pix2Pix
+  generator (3 input channels); `manga_colorizer_hint_final.pth` is the hint-guided `HintUNet`
+  (7 input channels: grayscale RGB + hint RGB + hint mask). `pretrained_generator.pth` stores the
+  best Stage 1 EMA weights under `model_state_dict`; `pix2pix_best.pth` stores the best Stage 2 EMA
+  weights; `hint_best.pth` stores the best hint fine-tune EMA weights. All live under `checkpoints/`
+  (ignored by Git); `load_model_for_inference` auto-detects which generator architecture a
+  checkpoint needs.
+- **Hint maps:** `manga_app/imaging.py` provides `strokes_to_hint_image` (normalized brush strokes →
+  RGBA map), `hint_channels_from_image` (RGBA map → 4-channel hint tensor) and
+  `colorize_pil(..., hint_map=...)`; `HintUNet` accepts `(x, hint)` and treats a missing hint as
+  zeros, which is exactly the automatic mode.
 - **Resuming:** set the checkpoint path and call `load_generator()` (supports both the Stage 1
   `model_state_dict` format and the Stage 2 `generator` format).
 - **Luminance-preserved inference:** `preserve_input_luminance()` (notebook) and
@@ -349,8 +490,12 @@ superseded by this full-data recipe; see [Latest Full-Data Pix2Pix Run](#latest-
 - **Hugging Face upload:** the optional upload cell targets `ahmedmousa44/manga-colorizer` and only
   runs when `HF_TOKEN` is available (environment variable or a Kaggle notebook secret); otherwise it
   skips safely. **Never hardcode tokens in a notebook.**
-- **Improving color quality further:** tune the L1/adversarial/VGG weights, try attention or
-  UNet++ generators, replace BatchNorm with InstanceNorm, or train at higher resolution with
-  patch-based discrimination.
+- **Improving color quality further:** hint guidance now solves the controllable wrong-hue case;
+  remaining ideas are larger/more varied hint shapes (lines or masks rather than ellipses), adding
+  chroma or adversarial losses during hint fine-tuning, longer fine-tuning or higher-resolution
+  hint propagation, tuning the L1/adversarial/VGG weights, trying attention or UNet++ generators,
+  replacing BatchNorm with InstanceNorm, or training at higher resolution with patch-based
+  discrimination and exploring diffusion-based colorizers.
 - **Beyond PSNR/L1:** add FID, a color-consistency metric, or a human preference study for a fuller
-  evaluation of colorization quality.
+  evaluation of colorization quality; for hint guidance, evaluate with real user-drawn strokes as
+  well as oracle hints.
