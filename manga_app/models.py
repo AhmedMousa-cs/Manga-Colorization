@@ -66,6 +66,33 @@ class UNet(nn.Module):
         return torch.tanh(self.final_conv(x))
 
 
+class HintUNet(UNet):
+    """UNet generator conditioned on optional user color hints.
+
+    Inputs:
+    - ``x``: grayscale image replicated to RGB, shape ``(B, 3, H, W)`` in ``[-1, 1]``.
+    - ``hint``: optional ``(B, 4, H, W)`` tensor with hint RGB in ``[-1, 1]``
+      (zero where unpainted) followed by a 1-channel mask in ``[0, 1]``.
+
+    The first convolution has 7 input channels. When initialized from a normal
+    (3-channel) UNet checkpoint, the new hint channels start at zero so the
+    model initially behaves exactly like the automatic generator; fine-tuning
+    teaches it to follow the hint colors.
+    """
+
+    accepts_hints = True
+
+    def __init__(self, features=(64, 128, 256, 512)):
+        super().__init__(in_channels=7, out_channels=3, features=features)
+
+    def forward(self, x, hint=None):
+        if hint is None:
+            hint = torch.zeros(
+                x.size(0), 4, x.size(2), x.size(3), dtype=x.dtype, device=x.device
+            )
+        return super().forward(torch.cat((x, hint), dim=1))
+
+
 class PatchGANDiscriminator(nn.Module):
     """PatchGAN conditioned on the B&W input (6 channels: B&W + color)."""
 
@@ -162,6 +189,8 @@ def build_model(model_type: str, device=None) -> nn.Module:
     key = model_type.lower()
     if key in ("pix2pix", "unet", "pix2pix (unet)"):
         model = UNet()
+    elif key in ("pix2pix_hint", "hint", "hintunet", "pix2pix (hints)"):
+        model = HintUNet()
     elif key in ("autoencoder", "autoencoder baseline"):
         model = Autoencoder()
     else:

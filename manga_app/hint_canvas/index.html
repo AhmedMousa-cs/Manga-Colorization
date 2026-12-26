@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Manga Hint Canvas</title>
+<style>
+  :root {
+    --panel: #0f141c;
+    --panel-border: rgba(255, 255, 255, 0.14);
+    --canvas-bg: #1b2029;
+    --text: #f5f7fa;
+    --muted: #9aa7b8;
+    --accent: #ff7a00;
+  }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    font-family: "Source Sans Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    color: var(--text);
+  }
+  .wrap {
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 440px;
+    background: var(--panel);
+    border: 1px solid var(--panel-border);
+    border-radius: 12px;
+    padding: 12px;
+  }
+  .toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .title {
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+  }
+  .status {
+    flex: 1;
+    color: var(--muted);
+    font-size: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  button {
+    appearance: none;
+    border: 1px solid var(--panel-border);
+    background: #1c2430;
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    border-radius: 8px;
+    padding: 6px 10px;
+    cursor: pointer;
+    transition: background 120ms ease, opacity 120ms ease;
+  }
+  button:hover:not(:disabled) { background: #273244; }
+  button:disabled { opacity: 0.38; cursor: default; }
+  .canvas-box {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 1 / 1;
+    background: var(--canvas-bg);
+    border: 1px solid var(--panel-border);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+    cursor: crosshair;
+  }
+  .canvas-box.empty canvas { cursor: default; }
+  .placeholder {
+    position: absolute;
+    inset: 0;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    text-align: center;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .canvas-box.empty .placeholder { display: flex; }
+  .hint {
+    margin-top: 8px;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.4;
+  }
+</style>
+</head>
+<body>
+<div class="wrap" id="wrap">
+  <div class="toolbar">
+    <span class="title">🖌️ Hint canvas</span>
+    <span class="status" id="status">No strokes</span>
+    <button id="undo" type="button" disabled>Undo</button>
+    <button id="clear" type="button" disabled>Clear</button>
+  </div>
+  <div class="canvas-box empty" id="canvasBox">
+    <canvas id="canvas" width="384" height="384" aria-label="Hint painting canvas"></canvas>
+    <div class="placeholder" id="placeholder">Upload an image to paint color hints</div>
+  </div>
+  <div class="hint">
+    Paint dabs in the colors you want the model to use. Transparent areas stay auto-colored.
+  </div>
+</div>
+<script>
+(function () {
+  "use strict";
+
+  const SIZE = 384;
+  const canvas = document.getElementById("canvas");
+  const canvasBox = document.getElementById("canvasBox");
+  const placeholder = document.getElementById("placeholder");
+  const statusEl = document.getElementById("status");
+  const undoBtn = document.getElementById("undo");
+  const clearBtn = document.getElementById("clear");
+  const ctx = canvas.getContext("2d");
+
+  let image = null;
+  let imageSrc = null;
+  let imageId = null;
+  let strokes = [];
+  let activeStroke = null;
+  let brushRadius = 0.04;
+  let brushColor = "#ff7a00";
+  let currentImageArg = null;
+
+  function postMessage(type, payload) {
+    if (window.parent === window) return;
+    window.parent.postMessage(
+      Object.assign({ isStreamlitMessage: true, type: type }, payload || {}),
+      "*"
+    );
+  }
+
+  function resizeHeight() {
+    const wrap = document.getElementById("wrap");
+    const height = Math.ceil((wrap ? wrap.getBoundingClientRect().height : 440) + 10);
+    postMessage("streamlit:setFrameHeight", { height: height });
+  }
+
+  function drawStroke(targetCtx, stroke) {
+    const pts = stroke.points || [];
+    if (!pts.length) return;
+    const r = Math.max(0.5, Number(stroke.r || brushRadius) * SIZE);
+    targetCtx.fillStyle = stroke.color || brushColor;
+    targetCtx.strokeStyle = stroke.color || brushColor;
+    targetCtx.lineCap = "round";
+    targetCtx.lineJoin = "round";
+    targetCtx.lineWidth = 2 * r;
+    if (pts.length > 1) {
+      targetCtx.beginPath();
+      targetCtx.moveTo(pts[0][0] * SIZE, pts[0][1] * SIZE);
+      for (let i = 1; i < pts.length; i++) {
+        targetCtx.lineTo(pts[i][0] * SIZE, pts[i][1] * SIZE);
+      }
+      targetCtx.stroke();
+    }
+    // Round caps / dabs at every point, matching the Pillow rasterizer.
+    for (let i = 0; i < pts.length; i++) {
+      targetCtx.beginPath();
+      targetCtx.arc(pts[i][0] * SIZE, pts[i][1] * SIZE, r, 0, Math.PI * 2);
+      targetCtx.fill();
+    }
+  }
+
+  function redraw() {
+    ctx.clearRect(0, 0, SIZE, SIZE);
+    if (image) {
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(image, 0, 0, SIZE, SIZE);
+    } else {
+      ctx.fillStyle = "#1b2029";
+      ctx.fillRect(0, 0, SIZE, SIZE);
+    }
+    for (let i = 0; i < strokes.length; i++) drawStroke(ctx, strokes[i]);
+    if (activeStroke) drawStroke(ctx, activeStroke);
+  }
+
+  function updateUi() {
+    const hasImage = Boolean(image);
+    canvasBox.classList.toggle("empty", !hasImage);
+    placeholder.style.display = hasImage ? "none" : "flex";
+    const count = strokes.length;
+    statusEl.textContent = count === 0 ? "No strokes" : (count === 1 ? "1 stroke" : count + " strokes");
+    undoBtn.disabled = (count === 0 && !activeStroke);
+    clearBtn.disabled = (count === 0 && !activeStroke);
+  }
+
+  function pushValue() {
+    postMessage("streamlit:setComponentValue", {
+      value: { image_id: imageId, strokes: strokes },
+      dataType: "json"
+    });
+  }
+
+  function eventToNormalized(event) {
+    const rect = canvas.getBoundingClientRect();
+    const x = (event.clientX - rect.left) / Math.max(rect.width, 1);
+    const y = (event.clientY - rect.top) / Math.max(rect.height, 1);
+    return [
+      Math.min(1, Math.max(0, x)),
+      Math.min(1, Math.max(0, y))
+    ];
+  }
+
+  function dist(a, b) {
+    const dx = a[0] - b[0];
+    const dy = a[1] - b[1];
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+
+  canvas.addEventListener("pointerdown", function (event) {
+    if (!image || (event.button !== undefined && event.button !== 0)) return;
+    event.preventDefault();
+    try { canvas.setPointerCapture(event.pointerId); } catch (err) { /* ignore */ }
+    const point = eventToNormalized(event);
+    activeStroke = { points: [point], r: brushRadius, color: brushColor };
+    redraw();
+    updateUi();
+  });
+
+  canvas.addEventListener("pointermove", function (event) {
+    if (!activeStroke || !image) return;
+    event.preventDefault();
+    const point = eventToNormalized(event);
+    const last = activeStroke.points[activeStroke.points.length - 1];
+    if (dist(point, last) >= 0.004) {
+      activeStroke.points.push(point);
+      redraw();
+    }
+  });
+
+  function finishStroke(event) {
+    if (!activeStroke) return;
+    if (event) {
+      try { canvas.releasePointerCapture(event.pointerId); } catch (err) { /* ignore */ }
+    }
+    const finished = activeStroke;
+    activeStroke = null;
+    if (finished.points && finished.points.length) {
+      strokes.push(finished);
+    }
+    redraw();
+    updateUi();
+    pushValue();
+  }
+
+  canvas.addEventListener("pointerup", finishStroke);
+  canvas.addEventListener("pointercancel", finishStroke);
+  canvas.addEventListener("lostpointercapture", function () {
+    if (activeStroke) finishStroke(null);
+  });
+
+  undoBtn.addEventListener("click", function () {
+    if (activeStroke) {
+      activeStroke = null;
+    } else if (strokes.length) {
+      strokes.pop();
+    }
+    redraw();
+    updateUi();
+    pushValue();
+  });
+
+  clearBtn.addEventListener("click", function () {
+    strokes = [];
+    activeStroke = null;
+    redraw();
+    updateUi();
+    pushValue();
+  });
+
+  window.addEventListener("resize", resizeHeight);
+
+  window.addEventListener("message", function (event) {
+    if (!event.data || event.data.type !== "streamlit:render") return;
+    const args = event.data.args || {};
+    const nextRadius = Number(args.brush_radius);
+    if (isFinite(nextRadius) && nextRadius > 0) brushRadius = Math.min(0.25, nextRadius);
+    if (typeof args.color === "string" && /^#[0-9a-fA-F]{6}$/.test(args.color)) brushColor = args.color;
+
+    const nextId = args.image_id || null;
+    const nextImage = typeof args.image === "string" && args.image.length ? args.image : null;
+    const imageChanged = nextId !== imageId || nextImage !== imageSrc;
+
+    if (imageChanged) {
+      imageId = nextId;
+      imageSrc = nextImage;
+      strokes = [];
+      activeStroke = null;
+      currentImageArg = nextImage;
+      if (nextImage) {
+        const loader = new Image();
+        loader.onload = function () {
+          if (currentImageArg !== nextImage) return;
+          image = loader;
+          redraw();
+          updateUi();
+          resizeHeight();
+        };
+        loader.onerror = function () {
+          if (currentImageArg !== nextImage) return;
+          image = null;
+          redraw();
+          updateUi();
+        };
+        loader.src = nextImage;
+      } else {
+        image = null;
+        redraw();
+        updateUi();
+      }
+    }
+    if (currentImageArg === nextImage) {
+      redraw();
+      updateUi();
+    }
+    resizeHeight();
+  });
+
+  redraw();
+  updateUi();
+  resizeHeight();
+  postMessage("streamlit:componentReady", { apiVersion: 1 });
+})();
+</script>
+</body>
+</html>

@@ -7,6 +7,8 @@ or double-click run_app.bat on Windows.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import importlib.util
 import io
 import json
@@ -16,6 +18,7 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 import streamlit as st
+import streamlit.components.v1 as components
 from PIL import Image
 
 from manga_app.config import (
@@ -54,12 +57,14 @@ from manga_app.imaging import (
     make_sample_grid,
     save_history_plot,
     save_pil,
+    strokes_to_hint_image,
 )
 from manga_app.inference import load_model_for_inference, model_summary
 from manga_app.models import Autoencoder, PatchGANDiscriminator, UNet, count_parameters
 from manga_app.training import (
     VGGPerceptualLoss,
     backup_checkpoint,
+    checkpoint_uses_hints,
     checkpoints_for_kind,
     evaluate,
     list_checkpoints,
@@ -73,6 +78,12 @@ from manga_app.training import (
 
 st.set_page_config(page_title="Manga Colorization Studio", page_icon="🎨", layout="wide")
 ensure_directories()
+
+# Local Streamlit custom component: HTML canvas for painting optional color hints.
+_hint_canvas_component = components.declare_component(
+    "manga_hint_canvas",
+    path=str(PROJECT_ROOT / "manga_app" / "hint_canvas"),
+)
 
 SOURCE_ROWS_API = "HF rows API (fast)"
 SOURCE_STREAMING = "HF streaming (like the notebook)"
@@ -622,6 +633,7 @@ with tab_color:
     st.caption(
         "Upload an image (B&W or any image) and choose the checkpoint you want to try. "
         "For crisp manga line art, the final output keeps the input's LAB luminance and takes the model's color channels. "
+        "Hint-guided Pix2Pix checkpoints (auto-detected from the checkpoint) also accept optional painted color hints. "
         "Evaluation metrics still use raw model outputs."
     )
 
@@ -654,6 +666,67 @@ with tab_color:
     if not ready:
         _show_checkpoint_selector_missing()
 
+    # Hint canvas: shown only when the selected Pix2Pix checkpoint expects hints.
+    hint_strokes: list[dict] = []
+    hint_image_id: str | None = None
+    pix_uses_hints = bool(
+        "pix2pix" in selected_color_paths
+        and checkpoint_uses_hints(selected_color_paths["pix2pix"])
+    )
+    if uploaded is not None and pix_uses_hints:
+        try:
+            hint_source = _load_uploaded_image(uploaded)
+            hint_image_id = hashlib.sha1(uploaded.getvalue()).hexdigest()[:16]
+            hint_preview = hint_source.convert("L").resize((IMAGE_SIZE, IMAGE_SIZE), Image.BICUBIC)
+            preview_buffer = io.BytesIO()
+            hint_preview.save(preview_buffer, format="PNG")
+            hint_data_url = "data:image/png;base64," + base64.b64encode(
+                preview_buffer.getvalue()
+            ).decode("ascii")
+
+            st.markdown("#### 🖌️ Optional color hints")
+            st.caption(
+                "This is a hint-guided checkpoint. Paint a few dabs in the colors you want "
+                "(for example hair, clothing or a background) and the model spreads them over the "
+                "matching regions. Leave the canvas empty for automatic colorization."
+            )
+            hint_cols = st.columns([1, 1, 2])
+            with hint_cols[0]:
+                hint_color = st.color_picker("Hint color", "#ff7a00", key="hint_color")
+            with hint_cols[1]:
+                hint_radius_pct = st.slider(
+                    "Brush size (% of width)",
+                    min_value=1.0,
+                    max_value=10.0,
+                    value=4.0,
+                    step=0.5,
+                    key="hint_brush_size",
+                )
+            hint_value = _hint_canvas_component(
+                image=hint_data_url,
+                image_id=hint_image_id,
+                brush_radius=float(hint_radius_pct) / 100.0,
+                color=hint_color,
+                key="hint_canvas",
+                default=None,
+            )
+            if isinstance(hint_value, dict) and hint_value.get("image_id") == hint_image_id:
+                hint_strokes = list(hint_value.get("strokes") or [])
+            stroke_count = len(hint_strokes)
+            if stroke_count:
+                st.caption(
+                    f"Hint strokes painted: **{stroke_count}** — "
+                    + (
+                        "Pix2Pix will follow the hints; the Autoencoder ignores them."
+                        if color_mode == "Compare Both"
+                        else "Pix2Pix will follow these hints."
+                    )
+                )
+            else:
+                st.caption("Hint strokes painted: **0** — automatic mode (no hints).")
+        except Exception as exc:
+            st.warning(f"Could not prepare the hint canvas: {type(exc).__name__}: {exc}")
+
     run_color = st.button(
         "🎨 Colorize Image",
         type="primary",
@@ -665,6 +738,14 @@ with tab_color:
         try:
             image = _load_uploaded_image(uploaded)
             ts = time.strftime("%Y%m%d_%H%M%S")
+            hint_map = (
+                strokes_to_hint_image(hint_strokes, IMAGE_SIZE)
+                if (hint_strokes and pix_uses_hints)
+                else None
+            )
+            hint_note = (
+                f" + {len(hint_strokes)} painted hint(s)" if hint_map is not None else " (automatic, no hints)"
+            )
 
             if color_mode == "Compare Both":
                 st.markdown("#### Comparison")
@@ -675,15 +756,24 @@ with tab_color:
                         caption="Input (B&W)",
                         width="stretch",
                     )
-                labels = {"pix2pix": "Pix2Pix (UNet)", "autoencoder": "Autoencoder Baseline"}
+                labels = {
+                    "pix2pix": "Pix2Pix (UNet, hint-guided)" if pix_uses_hints else "Pix2Pix (UNet)",
+                    "autoencoder": "Autoencoder Baseline",
+                }
                 for col, kind in zip(cols[1:], ["pix2pix", "autoencoder"]):
                     model = load_model_for_inference(kind, selected_color_paths[kind], device)
-                    _, output = colorize_pil(image, model, device, image_size=IMAGE_SIZE)
+                    kind_hint_map = hint_map if kind == "pix2pix" else None
+                    _, output = colorize_pil(
+                        image, model, device, image_size=IMAGE_SIZE, hint_map=kind_hint_map
+                    )
                     out_path = save_pil(output, APP_INFERENCE_DIR / f"{kind}_{ts}.png")
+                    caption = f"{labels[kind]} — {model_summary(model)}"
+                    if kind == "pix2pix" and pix_uses_hints:
+                        caption += hint_note
                     with col:
                         st.image(
                             output,
-                            caption=f"{labels[kind]} — {model_summary(model)}",
+                            caption=caption,
                             width="stretch",
                         )
                         st.download_button(
@@ -696,18 +786,27 @@ with tab_color:
                     st.caption(f"Saved: `{_rel(out_path)}`")
             else:
                 kind = "pix2pix" if color_mode == "Pix2Pix (UNet)" else "autoencoder"
-                label = "Pix2Pix (UNet)" if kind == "pix2pix" else "Autoencoder Baseline"
+                if kind == "pix2pix":
+                    label = "Pix2Pix (UNet, hint-guided)" if pix_uses_hints else "Pix2Pix (UNet)"
+                else:
+                    label = "Autoencoder Baseline"
                 model = load_model_for_inference(kind, selected_color_paths[kind], device)
-                input_preview, output = colorize_pil(image, model, device, image_size=IMAGE_SIZE)
+                kind_hint_map = hint_map if kind == "pix2pix" else None
+                input_preview, output = colorize_pil(
+                    image, model, device, image_size=IMAGE_SIZE, hint_map=kind_hint_map
+                )
                 out_path = save_pil(output, APP_INFERENCE_DIR / f"{kind}_{ts}.png")
                 st.markdown(f"#### Result — {label}")
                 cols = st.columns(2)
                 with cols[0]:
                     st.image(input_preview, caption="Input (B&W)", width="stretch")
                 with cols[1]:
+                    guided_caption = f"AI Colorized — {model_summary(model)}"
+                    if kind == "pix2pix" and pix_uses_hints:
+                        guided_caption += hint_note
                     st.image(
                         output,
-                        caption=f"AI Colorized — {model_summary(model)}",
+                        caption=guided_caption,
                         width="stretch",
                     )
                 st.download_button(

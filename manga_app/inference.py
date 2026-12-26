@@ -28,12 +28,21 @@ def load_model_for_inference(model_type: str, checkpoint_path, device: torch.dev
     if not checkpoint_path.exists():
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
 
-    model = build_model(kind, device)
     try:
         if kind == "autoencoder":
             state_dict = load_autoencoder_state_dict(checkpoint_path)
+            model = build_model(kind, device)
         else:
             state_dict = load_generator_state_dict(checkpoint_path)
+            first_weight = state_dict.get("encoder.0.0.weight")
+            in_channels = int(first_weight.shape[1]) if first_weight is not None else 3
+            if in_channels == 7:
+                # Hint-guided UNet checkpoint (grayscale + hint RGB + hint mask).
+                model = build_model("pix2pix_hint", device)
+            elif in_channels == 3:
+                model = build_model(kind, device)
+            else:
+                raise ValueError(f"Unsupported generator input channels: {in_channels}")
         model.load_state_dict(state_dict, strict=True)
     except Exception as exc:
         raise ValueError(

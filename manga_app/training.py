@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import time
+from functools import lru_cache
 from pathlib import Path
 
 import torch
@@ -296,6 +297,28 @@ def load_generator_state_dict(checkpoint_path) -> dict:
     """Load weights from pretrain, Pix2Pix or raw state-dict checkpoints."""
     ckpt = load_checkpoint_file(checkpoint_path, "cpu")
     return extract_state_dict(ckpt, ("generator", "generator_state", "model_state_dict", "state_dict"))
+
+
+@lru_cache(maxsize=16)
+def _generator_input_channels_cached(path_str: str, mtime_ns: int, size: int) -> int:
+    state_dict = load_generator_state_dict(path_str)
+    weight = state_dict.get("encoder.0.0.weight")
+    return int(weight.shape[1]) if weight is not None and weight.ndim == 4 else 3
+
+
+def generator_input_channels(checkpoint_path) -> int:
+    """Return the generator's first-conv input channels (3 = plain, 7 = hint-guided)."""
+    path = Path(checkpoint_path)
+    stat = path.stat()
+    return _generator_input_channels_cached(str(path.resolve()), stat.st_mtime_ns, stat.st_size)
+
+
+def checkpoint_uses_hints(checkpoint_path) -> bool:
+    """True when the Pix2Pix checkpoint expects hint RGB + mask input channels."""
+    try:
+        return generator_input_channels(checkpoint_path) == 7
+    except Exception:
+        return False
 
 
 def load_autoencoder_state_dict(checkpoint_path) -> dict:

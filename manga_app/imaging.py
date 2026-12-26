@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from PIL import Image
+from PIL import Image, ImageColor, ImageDraw
 
 _RESAMPLING = getattr(Image, "Resampling", Image)
 BICUBIC = _RESAMPLING.BICUBIC
@@ -67,12 +67,55 @@ def preserve_input_luminance(
     return Image.merge("LAB", (l_channel, a_channel, b_channel)).convert("RGB")
 
 
+def strokes_to_hint_image(strokes, size: int = 256) -> Image.Image:
+    """Rasterize canvas brush strokes into an RGBA hint map for ``HintUNet``.
+
+    Each stroke is a dict ``{"points": [[x, y], ...], "r": radius, "color": "#rrggbb"}``
+    with ``x``, ``y`` and ``r`` normalized by the image width/height (0..1).
+    Transparent pixels mean "no hint".
+    """
+    canvas = Image.new("RGBA", (int(size), int(size)), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    for stroke in strokes or []:
+        try:
+            r, g, b = ImageColor.getrgb(str(stroke.get("color", "#ff7a00")))[:3]
+        except (ValueError, TypeError):
+            r, g, b = 255, 122, 0
+        radius = max(1.0, float(stroke.get("r", 0.03)) * size)
+        raw_points = stroke.get("points") or [[stroke.get("x", 0.5), stroke.get("y", 0.5)]]
+        points = [(float(p[0]) * size, float(p[1]) * size) for p in raw_points]
+        fill = (r, g, b, 255)
+        if len(points) > 1:
+            draw.line(points, fill=fill, width=max(1, int(round(2 * radius))), joint="curve")
+        for x, y in points:
+            draw.ellipse((x - radius, y - radius, x + radius, y + radius), fill=fill)
+    return canvas
+
+
+def hint_channels_from_image(hint_map: Image.Image, image_size: int, device) -> torch.Tensor:
+    """Convert an RGBA hint map to the 4-channel hint tensor expected by ``HintUNet``.
+
+    Returns ``(1, 4, image_size, image_size)``: hint RGB in ``[-1, 1]`` (zero where
+    unpainted) followed by the hint mask in ``[0, 1]``.
+    """
+    rgba = hint_map.convert("RGBA")
+    if rgba.size != (image_size, image_size):
+        rgba = rgba.resize((image_size, image_size), resample=BICUBIC)
+    array = np.asarray(rgba, dtype=np.float32) / 255.0
+    mask = (array[..., 3] > 0.5).astype(np.float32)
+    rgb = array[..., :3] * 2.0 - 1.0
+    hint = np.concatenate([rgb * mask[..., None], mask[..., None]], axis=-1)
+    tensor = torch.from_numpy(np.ascontiguousarray(hint)).permute(2, 0, 1).unsqueeze(0)
+    return tensor.to(device)
+
+
 def colorize_pil(
     image: Image.Image,
     model: torch.nn.Module,
     device: torch.device,
     image_size: int = 256,
     preserve_luminance: bool = True,
+    hint_map: Image.Image | None = None,
 ) -> tuple[Image.Image, Image.Image]:
     """Colorize one image.
 
@@ -82,6 +125,10 @@ def colorize_pil(
     With ``preserve_luminance=True`` (default) the output keeps the input's
     CIELAB lightness channel for sharp line art and takes only the model's
     predicted chroma.
+
+    For hint-guided checkpoints (``HintUNet``), pass ``hint_map`` as an RGBA PIL
+    image where painted pixels carry a color and transparent pixels mean "no
+    hint". A ``None`` hint map falls back to automatic colorization.
     """
     rgb = image.convert("RGB")
     original_size = rgb.size
@@ -92,7 +139,14 @@ def colorize_pil(
 
     model.eval()
     with torch.no_grad():
-        output_tensor = model(input_tensor).squeeze(0).detach().cpu()
+        if getattr(model, "accepts_hints", False):
+            if hint_map is not None:
+                hint = hint_channels_from_image(hint_map, image_size, device)
+            else:
+                hint = torch.zeros(1, 4, image_size, image_size, device=device)
+            output_tensor = model(input_tensor, hint).squeeze(0).detach().cpu()
+        else:
+            output_tensor = model(input_tensor).squeeze(0).detach().cpu()
 
     output_image = tensor_to_pil(output_tensor, minus_one_to_one=True)
     if output_image.size != original_size:
