@@ -109,6 +109,39 @@ def hint_channels_from_image(hint_map: Image.Image, image_size: int, device) -> 
     return tensor.to(device)
 
 
+def lab_colorize_tensor(
+    model: torch.nn.Module,
+    rgb01: torch.Tensor,
+    hint: torch.Tensor | None = None,
+    tta: bool = True,
+) -> torch.Tensor:
+    """Run a Lab colorizer (``HintDDColor``) and return sRGB ``[0, 1]`` predictions.
+
+    ``rgb01`` is the grayscale input replicated to 3 channels in ``[0, 1]``.
+    Its CIELAB ``L`` is rendered as neutral grayscale sRGB (``a = b = 0``) and
+    passed to the model to predict ``ab``; the final sRGB image combines the
+    input ``L`` with the predicted ``ab``. With ``tta=True`` the prediction is
+    averaged with a horizontally flipped pass (flip-TTA, as used in the
+    clean-test evaluation).
+    """
+    from .hint_ddcolor import lab_to_rgb, rgb_to_lab
+
+    L, _ = rgb_to_lab(rgb01)
+    zero_ab = torch.zeros(
+        rgb01.size(0), 2, rgb01.size(2), rgb01.size(3),
+        device=rgb01.device, dtype=rgb01.dtype,
+    )
+    gray_rgb = lab_to_rgb(L, zero_ab)
+    accepts_hints = bool(getattr(model, "accepts_hints", False))
+    ab = model(gray_rgb, hint) if accepts_hints else model(gray_rgb)
+    if tta:
+        gray_flip = torch.flip(gray_rgb, dims=[3])
+        hint_flip = torch.flip(hint, dims=[3]) if hint is not None else None
+        ab_flip = model(gray_flip, hint_flip) if accepts_hints else model(gray_flip)
+        ab = 0.5 * (ab + torch.flip(ab_flip, dims=[3]))
+    return lab_to_rgb(L, ab.float())
+
+
 def colorize_pil(
     image: Image.Image,
     model: torch.nn.Module,
@@ -116,6 +149,7 @@ def colorize_pil(
     image_size: int = 256,
     preserve_luminance: bool = True,
     hint_map: Image.Image | None = None,
+    tta: bool = True,
 ) -> tuple[Image.Image, Image.Image]:
     """Colorize one image.
 
@@ -126,9 +160,12 @@ def colorize_pil(
     CIELAB lightness channel for sharp line art and takes only the model's
     predicted chroma.
 
-    For hint-guided checkpoints (``HintUNet``), pass ``hint_map`` as an RGBA PIL
-    image where painted pixels carry a color and transparent pixels mean "no
-    hint". A ``None`` hint map falls back to automatic colorization.
+    For hint-guided checkpoints (``HintUNet`` or ``HintDDColor``), pass
+    ``hint_map`` as an RGBA PIL image where painted pixels carry a color and
+    transparent pixels mean "no hint". A ``None`` hint map falls back to
+    automatic colorization. ``HintDDColor`` checkpoints are Lab colorizers:
+    they already keep the input lightness, and ``tta=True`` (default) enables
+    flip-TTA for them (ignored by the other architectures).
     """
     rgb = image.convert("RGB")
     original_size = rgb.size
@@ -136,19 +173,29 @@ def colorize_pil(
 
     gray_resized = resize_pair(gray, image_size).convert("RGB")
     input_tensor = pil_to_tensor(gray_resized).unsqueeze(0).to(device)
+    is_lab = bool(getattr(model, "is_lab_colorizer", False))
 
     model.eval()
     with torch.no_grad():
+        hint = None
         if getattr(model, "accepts_hints", False):
             if hint_map is not None:
                 hint = hint_channels_from_image(hint_map, image_size, device)
             else:
                 hint = torch.zeros(1, 4, image_size, image_size, device=device)
-            output_tensor = model(input_tensor, hint).squeeze(0).detach().cpu()
-        else:
-            output_tensor = model(input_tensor).squeeze(0).detach().cpu()
 
-    output_image = tensor_to_pil(output_tensor, minus_one_to_one=True)
+        if is_lab:
+            output_rgb01 = lab_colorize_tensor(
+                model, input_tensor * 0.5 + 0.5, hint=hint, tta=tta
+            ).squeeze(0).detach().cpu()
+            output_image = tensor_to_pil(output_rgb01, minus_one_to_one=False)
+        else:
+            if hint is not None:
+                output_tensor = model(input_tensor, hint).squeeze(0).detach().cpu()
+            else:
+                output_tensor = model(input_tensor).squeeze(0).detach().cpu()
+            output_image = tensor_to_pil(output_tensor, minus_one_to_one=True)
+
     if output_image.size != original_size:
         output_image = output_image.resize(original_size, resample=BICUBIC)
     if preserve_luminance:
@@ -173,13 +220,18 @@ def make_sample_grid(
 
     bw = bw_batch[:n].detach().cpu()
     target = color_batch[:n].detach().cpu()
+    is_lab = bool(getattr(model, "is_lab_colorizer", False))
 
     model.eval()
     with torch.no_grad():
-        outputs = model(bw_batch[:n].to(device)).detach().cpu()
+        bw_dev = bw_batch[:n].to(device)
+        if is_lab:
+            outputs = lab_colorize_tensor(model, bw_dev * 0.5 + 0.5, tta=False).detach().cpu()
+        else:
+            outputs = model(bw_dev).detach().cpu()
 
     tiles = [[tensor_to_pil(bw[i]) for i in range(n)],
-             [tensor_to_pil(outputs[i]) for i in range(n)],
+             [tensor_to_pil(outputs[i], minus_one_to_one=not is_lab) for i in range(n)],
              [tensor_to_pil(target[i]) for i in range(n)]]
 
     size = tiles[0][0].size[0]

@@ -2,8 +2,11 @@
 
 Architectures:
 - UNet generator (~31.0M parameters) for Pix2Pix.
+- HintUNet: 7-channel hint-guided UNet (Pix2Pix + color hints).
 - PatchGAN discriminator (~2.8M parameters).
 - Plain Encoder-Decoder Autoencoder (~5.5M parameters) baseline.
+- HintDDColor: fine-tuned DDColor-artistic (ConvNeXt-L + transformer decoder,
+  ~227M parameters, see ``manga_app/hint_ddcolor.py``).
 """
 
 from __future__ import annotations
@@ -180,17 +183,26 @@ class Autoencoder(nn.Module):
 
 MODEL_TYPES = {
     "pix2pix": "Pix2Pix (UNet)",
+    "hintddcolor": "HintDDColor (DDColor-artistic)",
     "autoencoder": "Autoencoder Baseline",
 }
 
 
 def build_model(model_type: str, device=None) -> nn.Module:
-    """Create a generator/autoencoder for ``model_type`` ('pix2pix' or 'autoencoder')."""
+    """Create a generator/autoencoder for ``model_type``.
+
+    Supported: ``pix2pix`` (UNet), ``pix2pix_hint`` / ``hintunet`` (7-channel
+    HintUNet), ``hintddcolor`` / ``ddcolor`` (HintDDColor) and ``autoencoder``.
+    """
     key = model_type.lower()
     if key in ("pix2pix", "unet", "pix2pix (unet)"):
         model = UNet()
     elif key in ("pix2pix_hint", "hint", "hintunet", "pix2pix (hints)"):
         model = HintUNet()
+    elif key in ("hintddcolor", "hint_ddcolor", "ddcolor", "hintddcolor (ddcolor-artistic)"):
+        from .hint_ddcolor import HintDDColor
+
+        model = HintDDColor(input_size=256)
     elif key in ("autoencoder", "autoencoder baseline"):
         model = Autoencoder()
     else:

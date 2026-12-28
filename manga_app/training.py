@@ -80,21 +80,34 @@ def _batch_limit(loader, max_batches):
     return total
 
 
-def evaluate(model, dataloader, device, max_batches=20, on_batch=None) -> dict:
-    """Evaluate a generator/autoencoder on [0, 1] images. Returns L1, PSNR and batch count."""
+def evaluate(model, dataloader, device, max_batches=20, on_batch=None, tta: bool = False) -> dict:
+    """Evaluate a generator/autoencoder on [0, 1] images. Returns L1, PSNR and batch count.
+
+    ``HintDDColor`` checkpoints are LaB colorizers: the grayscale input is
+    converted to CIELAB L, rendered as neutral grayscale sRGB, passed through
+    the model to predict ``ab``, and converted back to sRGB for the L1/PSNR
+    metrics. ``tta=True`` averages the prediction with a horizontally flipped
+    pass (used only by Lab colorizers).
+    """
     model.eval()
     l1_total = 0.0
     psnr_total = 0.0
     batch_count = 0
     eval_criterion = nn.L1Loss()
     limit = _batch_limit(dataloader, max_batches or 0)
+    is_lab = bool(getattr(model, "is_lab_colorizer", False))
 
     with torch.no_grad():
         for i, (bw_imgs, color_imgs) in enumerate(dataloader):
             if limit and i >= limit:
                 break
             bw_imgs, color_imgs = bw_imgs.to(device), color_imgs.to(device)
-            outputs = model(bw_imgs)
+            if is_lab:
+                from .imaging import lab_colorize_tensor
+
+                outputs = lab_colorize_tensor(model, bw_imgs * 0.5 + 0.5, tta=tta) * 2.0 - 1.0
+            else:
+                outputs = model(bw_imgs)
             l1_total += eval_criterion(outputs, color_imgs).item()
 
             outputs_01 = torch.clamp(outputs * 0.5 + 0.5, 0, 1)
@@ -313,10 +326,40 @@ def generator_input_channels(checkpoint_path) -> int:
     return _generator_input_channels_cached(str(path.resolve()), stat.st_mtime_ns, stat.st_size)
 
 
+@lru_cache(maxsize=16)
+def _checkpoint_model_family_cached(path_str: str, mtime_ns: int, size: int) -> str:
+    state_dict = load_generator_state_dict(path_str)
+    keys = set(state_dict)
+    if any(key.startswith("base.encoder.") for key in keys):
+        if "hint_shortcut.weight" in keys:
+            return "hintddcolor"
+        return "unknown"
+    first_weight = state_dict.get("encoder.0.0.weight")
+    if first_weight is not None and first_weight.ndim == 4:
+        return "hintunet" if int(first_weight.shape[1]) == 7 else "unet"
+    if "encoder.encoder.0.weight" in keys or "decoder.decoder.0.weight" in keys:
+        return "autoencoder"
+    return "unknown"
+
+
+def checkpoint_model_family(checkpoint_path) -> str:
+    """Detect the architecture stored in a checkpoint.
+
+    Returns one of ``"hintddcolor"`` (fine-tuned DDColor-artistic with hint
+    stem/shortcut), ``"hintunet"`` (7-channel hint-guided UNet), ``"unet"``
+    (plain Pix2Pix generator), ``"autoencoder"`` or ``"unknown"``.
+    """
+    path = Path(checkpoint_path)
+    stat = path.stat()
+    return _checkpoint_model_family_cached(str(path.resolve()), stat.st_mtime_ns, stat.st_size)
+
+
 def checkpoint_uses_hints(checkpoint_path) -> bool:
-    """True when the Pix2Pix checkpoint expects hint RGB + mask input channels."""
+    """True when a checkpoint accepts color hints (HintUNet or HintDDColor)."""
     try:
-        return generator_input_channels(checkpoint_path) == 7
+        if generator_input_channels(checkpoint_path) == 7:
+            return True
+        return checkpoint_model_family(checkpoint_path) == "hintddcolor"
     except Exception:
         return False
 

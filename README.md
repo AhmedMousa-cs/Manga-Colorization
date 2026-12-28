@@ -1,14 +1,19 @@
-# 🎨 Manga Colorization with Pix2Pix
+# 🎨 Manga Colorization with Pix2Pix & HintDDColor
 
-Automatic colorization of black-and-white manga panels with a **conditional GAN (Pix2Pix)**:
-a **UNet generator** with skip connections and a **PatchGAN discriminator**, trained on the
+Automatic and hint-guided colorization of black-and-white manga panels. The project started with a
+**conditional GAN (Pix2Pix)**: a **UNet generator** with skip connections and a **PatchGAN
+discriminator**, trained on the
 [`MichaelP84/manga-colorization-dataset`](https://huggingface.co/datasets/MichaelP84/manga-colorization-dataset)
-(11,920 One Piece manga panels).
+(11,920 One Piece manga panels). The **strongest model is now `HintDDColor`** — a fine-tuned
+[`DDColor-artistic`](https://github.com/piddnad/DDColor) model that takes neutral grayscale + optional
+color hints and clearly beats both Pix2Pix and HintUNet on automatic and hinted colorization
+(see [HintDDColor](#hintddcolor-best-automatic--hint-guided-model)).
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.x-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/)
 [![Jupyter](https://img.shields.io/badge/Jupyter-Notebook-F37626?logo=jupyter&logoColor=white)](manga_colorization.ipynb)
 [![Hint-Guided](https://img.shields.io/badge/Notebook-Hint--Guided%20Colorization-ff7a00?logo=jupyter&logoColor=white)](hint_colorization.ipynb)
+[![HintDDColor](https://img.shields.io/badge/Model-HintDDColor%20(DDColor--artistic)-00a67e?logo=kaggle&logoColor=white)](#hintddcolor-best-automatic--hint-guided-model)
 [![Dataset](https://img.shields.io/badge/Dataset-Hugging%20Face-FFD21E?logo=huggingface&logoColor=black)](https://huggingface.co/datasets/MichaelP84/manga-colorization-dataset)
 
 ---
@@ -36,14 +41,22 @@ panel into a colorized RGB panel:
   fine-tunes the Stage 1 generator into a 7-channel `HintUNet` that accepts optional user color hints
   (a few painted dabs), so ambiguous colors such as hair or backgrounds can be steered directly.
   The Streamlit app detects hint checkpoints automatically and shows a brush canvas.
+- **Best model — HintDDColor** — fine-tunes pretrained **DDColor-artistic** (ConvNeXt-L encoder +
+  transformer color decoder, predicting Lab `a*`/`b*` from neutral grayscale) with a hint stem and a
+  zero-initialised hint→`ab` shortcut. Evaluated on a leakage-safe clean test split, it improves
+  automatic PSNR by **+0.50 dB** over HintUNet v1 and up to **+0.73 dB** over HintUNet v3, with
+  much better colour statistics; flip-TTA adds another ~`+0.19 dB`. Trained on Kaggle T4, vendored
+  with Apache-2.0 attribution under [`manga_app/ddcolor/`](manga_app/ddcolor).
 - **GPU-ready** — designed for a Kaggle T4 (or Colab GPU) runtime.
-- **Local Studio app** — a Streamlit UI ([`app.py`](app.py)) to colorize images, train both models,
-  evaluate/compare them and browse checkpoints/results without opening a notebook.
+- **Local Studio app** — a Streamlit UI ([`app.py`](app.py)) to colorize images (Pix2Pix, HintUNet,
+  HintDDColor or Autoencoder), train Pix2Pix/Autoencoder, evaluate/compare models and browse
+  checkpoints/results without opening a notebook.
 
-> **Latest results:** see [Latest Full-Data Pix2Pix Run](#latest-full-data-pix2pix-run) for the
-> executed Kaggle T4 run (held-out validation metrics, sample grids and training curves), and
-> [Hint-Guided Colorization](#hint-guided-colorization-fixing-wrong-hues) for the hint-following
-> fine-tune that fixes ambiguous hues (`hint_colorization.ipynb`, executed on Kaggle T4).
+> **Latest results:** see [HintDDColor](#hintddcolor-best-automatic--hint-guided-model) for the
+> current best model (leakage-safe clean-test results, hint-following, Kaggle kernels), and
+> [Latest Full-Data Pix2Pix Run](#latest-full-data-pix2pix-run) and
+> [Hint-Guided Colorization](#hint-guided-colorization-fixing-wrong-hues) for the earlier Pix2Pix
+> and `HintUNet` runs.
 
 > **Baseline included:** [`autoencoder_baseline.ipynb`](autoencoder_baseline.ipynb) trains a simpler
 > Encoder–Decoder autoencoder with L1 loss only, for comparison against the full Pix2Pix pipeline.
@@ -205,6 +218,129 @@ fine-tuning, longer training, or a diffusion-based colorizer are natural next st
 
 ---
 
+## HintDDColor (Best Automatic & Hint-Guided Model)
+
+`HintDDColor` is the strongest colorizer in this repository. It starts from the pretrained
+**DDColor-artistic** model ([`piddnad/DDColor-models`](https://huggingface.co/piddnad/DDColor-models),
+`ddcolor_artistic.pth`, Apache-2.0, revision `e9e7b527709c8aeb2f5e1bf701e72fd468a13baa`, sha256
+`a591ee5beedad36de703d8977e92d0c30c1eedc6453fd1b300f3b460842a23a9`) and is fine-tuned on the manga
+data with two zero-initialised hint paths.
+
+| | |
+|---|---|
+| **Base model** | DDColor-artistic: ConvNeXt-L encoder + `MultiScaleColorDecoder` transformer (9 layers, 100 queries), 227,881,622 parameters |
+| **Input → output** | neutral grayscale RGB built from CIELAB `L` (`a = b = 0`) → predicted Lab `ab`; the input `L` and predicted `ab` are converted back to sRGB |
+| **Hint conditioning** | `HintStemConv` adds a 4-channel hint convolution to the ConvNeXt patch-embed input; `hint_shortcut` adds a full-resolution 1×1 hint→`ab` shortcut. Both start at **zero**, so at initialization the model is exactly pretrained DDColor; fine-tuning teaches it to copy and spread hint colours |
+| **Hint format** | same `(B,4,H,W)` layout as `HintUNet`: `hint_rgb × mask` in `[-1,1]`, followed by the mask in `[0,1]` |
+| **Vendored code** | [`manga_app/ddcolor/`](manga_app/ddcolor) (self-contained Apache-2.0 copies + `LICENSE` + `ATTRIBUTION.md`) and wrapper [`manga_app/hint_ddcolor.py`](manga_app/hint_ddcolor.py) |
+| **Shipped checkpoint** | `checkpoints/manga_colorizer_hintddcolor_best.pt` (git-ignored; 911,897,623 bytes / 869.7 MiB; sha256 `72666702a99e2255ea3cc4512802dcbb9a9722f775a8937a59bce8a5083b915f`), best epoch **29** |
+
+### Leakage-safe data protocol
+
+The source dataset contains near-duplicate panels, so the earlier random 1,000-pair validation split
+can share near-duplicates with training images. HintDDColor uses a stricter split built from the same
+11,920 pairs (seed `2027`, dHash Hamming threshold ≤ 6):
+
+| Split | Pairs | Use |
+|---|---:|---|
+| Train | 10,920 | same training pairs as the other models |
+| Selection-val | 468 | checkpoint selection only |
+| Clean pool | 936 | 59 duplicate clusters / 60 near-duplicate pairs touching train were purged, and 4 duplicate pairs were removed within the pool |
+| Clean test | 468 | evaluated **once** after model selection |
+
+### Training recipe (Kaggle T4)
+
+Public kernels (sources and logs included):
+[`ahmedmousa44/manga-ddcolor-data`](https://www.kaggle.com/code/ahmedmousa44/manga-ddcolor-data) (data prep),
+[`ahmedmousa44/manga-hint-ddcolor`](https://www.kaggle.com/code/ahmedmousa44/manga-hint-ddcolor) (training),
+[`ahmedmousa44/manga-hint-ddcolor-eval`](https://www.kaggle.com/code/ahmedmousa44/manga-hint-ddcolor-eval) (evaluation).
+
+- **Loss:** Lab `ab` L1 + `0.25` × chroma-magnitude L1 (`|sqrt(a²+b²)|` difference), both weighted by `1 + 0.5 × mask` so pixels under hint strokes get extra weight; 50% random horizontal-flip augmentation.
+- **Optimizer:** AdamW, encoder `3e-5`, decoder `1e-4`, hint layers `2e-4` (no weight decay on hints), weight decay `0.01`, grad clip `1.0`, warmup `200` steps, cosine decay to `0.05×` base on a wall-clock schedule (`--lr-schedule time`).
+- **Batching & precision:** micro-batch 4 × gradient accumulation 4 (effective 16), 2 workers, fp16 AMP + GradScaler (~4.7× faster than bf16 emulation on T4).
+- **Schedule:** 30 epochs cap, `--time-budget-min 660`, patience 6; the run finished all 30 epochs in **474 min** (~15 min/epoch), exit 0, best epoch **29** selected by selection-val score.
+- **Training hints:** random ellipses and brush lines coloured from the target image (50% dabs from a 3×3-averaged patch, 50% oracle-coloured shapes; 35% brush lines, 1–8 strokes, 15% of images have no hints to preserve automatic mode).
+- **Evaluation hints:** `dab@5` = 5 single-colour dabs (fixed seed 2026), matching real user dabs; `oracle@5` = 5 ellipses filled with the ground-truth pixels underneath.
+
+### Clean-test results (468 unseen panels)
+
+PSNR in dB / L1 in `[0, 1]`, computed from the final sRGB prediction. Flip-TTA averages the prediction with a horizontally flipped pass.
+
+| Checkpoint / mode | Split | Hint mode | PSNR (dB) | L1 | Hint-region PSNR | Outside-hint PSNR |
+|---|---|---|---:|---:|---:|---:|
+| HintDDColor epoch 29, plain | selection-val | none | 23.877 | 0.0263 | – | – |
+| HintDDColor epoch 29, plain | selection-val | dab@5 | 23.919 | 0.0262 | 24.40 | 23.88 |
+| HintDDColor epoch 29, plain | selection-val | oracle@5 | 24.000 | 0.0260 | 25.49 | 23.90 |
+| HintDDColor epoch 29, plain | **clean test** | none | **23.539** | 0.0279 | – | – |
+| HintDDColor epoch 29, plain | **clean test** | dab@5 | **23.567** | 0.0278 | 23.85 | 23.54 |
+| HintDDColor epoch 29, plain | **clean test** | oracle@5 | 23.653 | 0.0276 | 24.81 | 23.57 |
+| HintDDColor epoch 29, **flip-TTA** | **clean test** | none | **23.725** | 0.0274 | – | – |
+| HintDDColor epoch 29, **flip-TTA** | **clean test** | dab@5 | **23.756** | 0.0273 | 24.08 | 23.73 |
+| HintDDColor epoch 29, **flip-TTA** | **clean test** | oracle@5 | 23.841 | 0.0271 | 25.09 | 23.76 |
+
+Automatic-mode colour metrics on clean test (plain): `chroma_ab` L1 `3.15`, `chroma_ycc` L1 `0.0219`,
+saturation ratio `0.83` (closer to ground truth = less washed out), hue error `47.9°`, grey-collapse
+fraction `9.8%` — all better than the previous HintUNet models.
+
+Head-to-head on the same clean-test split (plain unless marked TTA):
+
+| Model | Automatic PSNR | dab@5 PSNR | Notes |
+|---|---:|---:|---|
+| **HintDDColor (epoch 29)** | **23.539** (TTA **23.725**) | **23.567** (TTA **23.756**) | best overall; +0.19 dB with TTA |
+| HintUNet v1 (`manga_colorizer_hint_final.pth`, shipped) | 23.040 (TTA 22.978) | 23.049 (TTA 22.999) | oracle_6 24.185 |
+| HintUNet v3 (`hint_v3_best.pth`) | 22.808 (TTA 22.887) | 23.095 (TTA 23.206) | oracle_6 24.039 |
+
+- **HintDDColor wins automatic and realistic-dab colorization by a wide margin:** `+0.50 dB` auto and
+  `+0.52 dB` dab@5 over HintUNet v1; `+0.73 dB` auto and `+0.47 dB` dab@5 over HintUNet v3. With
+  flip-TTA the gap grows further.
+- **Oracle hints:** the oracle@5 PSNR of HintDDColor (23.65 plain / 23.84 TTA) is lower than the
+  HintUNet oracle_6 numbers above (24.19 / 24.04) — a different stroke budget (5 vs 6), and
+  HintUNet's 7-channel copy path fits oracle-coloured pixels more tightly. HintDDColor is still the
+  better model for automatic output and for realistic single-colour user dabs, which is what the app
+  paints; its dab region is at 23.85 dB (24.08 with TTA) vs 23.54 dB outside.
+- **Training progression:** selection-val score rose from 22.15 dB (epoch 1) to 23.90 dB (epoch 29).
+  The run hit the 30-epoch cap with the learning rate still ~`0.23×` base, so longer training is
+  optional headroom.
+
+### Using HintDDColor
+
+- **Checkpoint:** on the [training kernel](https://www.kaggle.com/code/ahmedmousa44/manga-hint-ddcolor)
+  output download `outputs/hddcolor_ft/checkpoints/best.pt` and save it locally as
+  `checkpoints/manga_colorizer_hintddcolor_best.pt` (git-ignored). The app lists it automatically under
+  "Pix2Pix checkpoint" and labels it **HintDDColor (DDColor-artistic, hint-guided)**.
+- **Streamlit app:** Colorize tab → select `checkpoints/manga_colorizer_hintddcolor_best.pt`,
+  upload a page, optionally paint dabs on the hint canvas, click **Colorize Image**. Flip-TTA is on by
+  default for HintDDColor (`color_tta` checkbox, slower but ~+0.2 dB better); the Evaluate tab has the
+  same optional TTA and supports HintDDColor checkpoints (L1/PSNR on raw Lab→sRGB outputs). On CPU a
+  256×256 image takes ~1–3 s including TTA.
+- **Python:**
+  ```python
+  from manga_app.inference import load_model_for_inference
+  from manga_app.imaging import colorize_pil, strokes_to_hint_image
+
+  model = load_model_for_inference("pix2pix", "checkpoints/manga_colorizer_hintddcolor_best.pt", device)
+  # or explicitly: load_model_for_inference("hintddcolor", path, device)
+  hint_map = strokes_to_hint_image(strokes, 256)  # RGBA PIL image, None for automatic mode
+  input_preview, colorized = colorize_pil(image, model, device, image_size=256, hint_map=hint_map, tta=True)
+  ```
+  `load_model_for_inference` auto-detects DDColor weights (`base.encoder.*` + `hint_shortcut.weight`)
+  even when called with `"pix2pix"`; `HintDDColor` is a Lab colorizer, so `colorize_pil` converts the
+  input grayscale to neutral-sRGB `L`, runs the model (with optional flip-TTA), and keeps the input
+  lightness for crisp line art.
+- **Attribution:** the DDColor model code is vendored under [`manga_app/ddcolor/`](manga_app/ddcolor)
+  from `piddnad/DDColor` (commit `2adb63f2`) under the **Apache License 2.0**; see
+  [`LICENSE`](manga_app/ddcolor/LICENSE) and [`ATTRIBUTION.md`](manga_app/ddcolor/ATTRIBUTION.md).
+  The pretrained `ddcolor_artistic.pth` weights are from `piddnad/DDColor-models` (Apache-2.0), and
+  the fine-tuned checkpoint remains subject to that license and the dataset's terms.
+- **Limitations:** inference runs at 256×256 internally (then resized back), so very thin
+  high-resolution details are limited. Real-user gains depend on where dabs are placed; the reported
+  dab numbers use the fixed 5-dab evaluation protocol. The model is larger (~870 MB checkpoint,
+  227.9M parameters) and slower on CPU than Pix2Pix/HintUNet (~1.2 s per 256×256 forward pass on a
+  desktop CPU, ~2.5 s with flip-TTA). Oracle-coloured hint shapes remain weaker than HintUNet's
+  (see above).
+
+---
+
 ## Autoencoder Baseline
 
 [`autoencoder_baseline.ipynb`](autoencoder_baseline.ipynb) is a lightweight comparison notebook
@@ -276,6 +412,11 @@ on the same **64 validation pairs** in `[0, 1]` (L1 lower is better, PSNR in dB 
 4. For hint-guided colorization, open [`manga_colorization-with-color-hints`](https://www.kaggle.com/code/ahmedmousa44/manga-colorization-with-color-hints)
    (or upload `hint_colorization.ipynb`), attach a dataset containing `pretrained_generator.pth`,
    and run all cells.
+5. For the strongest model, **HintDDColor**, run the public kernels
+   [`ahmedmousa44/manga-ddcolor-data`](https://www.kaggle.com/code/ahmedmousa44/manga-ddcolor-data)
+   (data prep), [`ahmedmousa44/manga-hint-ddcolor`](https://www.kaggle.com/code/ahmedmousa44/manga-hint-ddcolor)
+   (training on T4) and [`ahmedmousa44/manga-hint-ddcolor-eval`](https://www.kaggle.com/code/ahmedmousa44/manga-hint-ddcolor-eval)
+   (clean-test evaluation); their sources and logs are embedded in the notebooks.
 
 ### Google Colab
 
@@ -313,28 +454,32 @@ opens the app at <http://localhost:8501>.
 
 | Tab | What it does |
 |---|---|
-| 🎨 **Colorize** | Upload a B&W (or any) image, pick a checkpoint, colorize it with LAB luminance preservation (sharp line art), paint optional color hints when a hint-guided checkpoint is selected, compare Pix2Pix vs Autoencoder, and download the colored PNG |
-| 🚀 **Train** | Train Pix2Pix (Stage 1 + Stage 2) or the Autoencoder baseline, with live loss charts, progress bars, sample grids and checkpoints |
-| 📊 **Evaluate & Compare** | Compute L1 loss and PSNR on a separate stream of panels, compare both models, view sample grids and save a JSON report |
-| 📁 **Results & Checkpoints** | List discovered checkpoints and browse saved result grids, loss plots and inference outputs |
+| 🎨 **Colorize** | Upload a B&W (or any) image, pick a checkpoint (Pix2Pix, HintUNet, HintDDColor or Autoencoder), colorize with LAB luminance preservation (sharp line art), paint optional color hints when a hint-guided checkpoint is selected, toggle flip-TTA for HintDDColor, compare with the Autoencoder, and download the colored PNG |
+| 🚀 **Train** | Train Pix2Pix (Stage 1 + Stage 2) or the Autoencoder baseline, with live loss charts, progress bars, sample grids and checkpoints (HintDDColor is trained on Kaggle) |
+| 📊 **Evaluate & Compare** | Compute L1 loss and PSNR on a separate stream of panels for any supported checkpoint (including HintDDColor, with optional TTA), compare models, view sample grids and save a JSON report |
+| 📁 **Results & Checkpoints** | List discovered checkpoints (auto-labelled by architecture) and browse saved result grids, loss plots and inference outputs |
 
 **Using the Kaggle checkpoint.** Checkpoints are discovered automatically from
 `checkpoints/` (Pix2Pix / pretraining / hint-guided) and `checkpoints_autoencoder/` (Autoencoder).
-Put the file downloaded from the Kaggle run at `checkpoints/manga_colorizer_pix2pix_final.pth` and,
-for hint-guided colorization, `checkpoints/manga_colorizer_hint_final.pth` (a manual path can also
-be typed in the checkpoint selector). The lightweight final checkpoints store the generator weights
-under `generator` together with `metrics`, `history` and `config`; the loader also accepts Stage 1
-`model_state_dict` and older full Pix2Pix checkpoint formats, and detects a 7-channel hint-guided
-generator automatically. Checkpoints and outputs are git-ignored and are not committed to the
-repository.
+Put the file downloaded from the Kaggle run at `checkpoints/manga_colorizer_pix2pix_final.pth`, the
+HintUNet checkpoint at `checkpoints/manga_colorizer_hint_final.pth`, and the strongest model,
+HintDDColor, at `checkpoints/manga_colorizer_hintddcolor_best.pt` (a manual path can also be typed in
+the checkpoint selector). The lightweight final checkpoints store the generator weights under
+`generator` together with `metrics`, `history` and `config`; the loader also accepts Stage 1
+`model_state_dict`, older full Pix2Pix checkpoint formats and `HintDDColor` checkpoints
+(`state_dict` with `base.encoder.*` + `hint_shortcut.weight`). The architecture (3-channel UNet,
+7-channel HintUNet, HintDDColor or Autoencoder) is detected automatically. Checkpoints and outputs
+are git-ignored and are not committed to the repository.
 
-**Color hints in the app.** The Colorize tab checks the selected checkpoint's first convolution:
-if it expects 7 input channels (`HintUNet`), it shows a **Hint color** picker, a **Brush size**
-slider and a square canvas ([`manga_app/hint_canvas/index.html`](manga_app/hint_canvas/index.html),
-a local Streamlit component with Undo/Clear). Paint a few dabs, then colorize; leaving the canvas
-empty runs the same checkpoint in automatic mode. Changing the uploaded image resets the strokes.
-In **Compare Both**, hints guide Pix2Pix while the Autoencoder ignores them. Plain 3-channel
-Pix2Pix checkpoints keep the original UI with no canvas.
+**Color hints in the app.** The Colorize tab checks the selected checkpoint: for a 7-channel
+`HintUNet` or a `HintDDColor` checkpoint it shows a **Hint color** picker, a **Brush size** slider
+and a square canvas ([`manga_app/hint_canvas/index.html`](manga_app/hint_canvas/index.html), a local
+Streamlit component with Undo/Clear). Paint a few dabs, then colorize; leaving the canvas empty runs
+the same checkpoint in automatic mode. Changing the uploaded image resets the strokes. In **Compare
+Both**, hints guide the selected hint-capable model while the Autoencoder ignores them. Plain
+3-channel Pix2Pix checkpoints keep the original UI with no canvas. For HintDDColor, the **Flip TTA**
+checkbox (on by default in Colorize, off by default in Evaluate) averages the prediction with a
+horizontally flipped pass for ~`+0.2 dB` at roughly twice the inference time.
 
 **Quick test vs Full training.** The app defaults to a **Quick test** preset so everything can be
 verified on a CPU in seconds:
@@ -352,18 +497,21 @@ verified on a CPU in seconds:
   The app's Full preset trains from its RAM cache, so increase the cache size if you want more
   unique pairs per epoch; the flagship 10,920/1,000 held-out split lives in the notebook.
 - For crisp line art, **Colorize** returns the final image with the input's LAB luminance channel
-  and the model's predicted color channels (this applies to both models); evaluation and sample
+  and the model's predicted color channels (this applies to all models; HintDDColor predicts Lab
+  `ab` from neutral grayscale, so it is luminance-preserving by construction); evaluation and sample
   grids still report raw model outputs for honest L1/PSNR numbers.
 - Hint-guided colorization uses the same luminance-preserving post-process after the 7-channel
   `HintUNet` forward pass; hint RGB is converted to `[-1, 1]` and multiplied by the stroke mask,
-  matching the training tensor layout (`grayscale RGB + hint RGB × mask + mask`).
+  matching the training tensor layout (`grayscale RGB + hint RGB × mask + mask`). `HintDDColor`
+  consumes the exact same 4-channel hint tensor through its hint stem and shortcut.
 - Before a new run overwrites `manga_colorizer_pix2pix_final.pth` or `autoencoder_final.pth`, the app
   copies the existing file to `checkpoints/_backups/` or `checkpoints_autoencoder/_backups/`
   (backups are hidden from the checkpoint lists but can be loaded via the manual path field).
 - App outputs go to `outputs/app/inference/`, `outputs/app/eval/` and `outputs/app/train/`; the
   gallery also shows `outputs/visualizations/`, `outputs/loss_plots/` and the Autoencoder output folders.
-- The app works without a GPU. Inference takes under a second per 256×256 image on CPU; full
-  training is intended for a CUDA GPU (Kaggle T4 / Colab) or Apple MPS.
+- The app works without a GPU. Pix2Pix/HintUNet inference takes under a second per 256×256 image on
+  CPU; HintDDColor takes ~1–3 s on a desktop CPU (including flip-TTA). Full training is intended for
+  a CUDA GPU (Kaggle T4 / Colab) or Apple MPS.
 
 ---
 
@@ -439,10 +587,12 @@ end to end and is committed with its executed Kaggle T4 outputs.
 ├── manga_app/                  # Reusable app package
 │   ├── config.py               # Paths, defaults, device selection
 │   ├── models.py               # UNet, HintUNet (7-channel hint-guided UNet), PatchGAN, Autoencoder
+│   ├── hint_ddcolor.py         # HintDDColor wrapper (Lab colorizer, HintStemConv, hint_shortcut)
+│   ├── ddcolor/                # Vendored DDColor model code (Apache-2.0 LICENSE + ATTRIBUTION.md)
 │   ├── data.py                 # Streaming dataset, rows API source, RAM cache, DataLoader
-│   ├── training.py             # Losses, train/eval loops, checkpoint save/load/backup, hint detection
+│   ├── training.py             # Losses, train/eval loops, checkpoint save/load/backup, family detection
 │   ├── imaging.py              # PIL/tensor helpers, hint stroke rasterization, inference, grids, plots
-│   ├── inference.py            # Checkpoint loading (auto-detects 3- or 7-channel generators)
+│   ├── inference.py            # Checkpoint loading (auto-detects UNet / HintUNet / HintDDColor / Autoencoder)
 │   └── hint_canvas/index.html  # Streamlit custom component: brush canvas for painting color hints
 ├── run_app.bat                 # Windows launcher for the Streamlit app
 ├── requirements.txt            # Core notebook/app dependencies
@@ -474,13 +624,15 @@ end to end and is committed with its executed Kaggle T4 outputs.
   generator (3 input channels); `manga_colorizer_hint_final.pth` is the hint-guided `HintUNet`
   (7 input channels: grayscale RGB + hint RGB + hint mask). `pretrained_generator.pth` stores the
   best Stage 1 EMA weights under `model_state_dict`; `pix2pix_best.pth` stores the best Stage 2 EMA
-  weights; `hint_best.pth` stores the best hint fine-tune EMA weights. All live under `checkpoints/`
-  (ignored by Git); `load_model_for_inference` auto-detects which generator architecture a
-  checkpoint needs.
+  weights; `hint_best.pth` stores the best hint fine-tune EMA weights. The current best model,
+  `manga_colorizer_hintddcolor_best.pt`, stores `HintDDColor` weights under `state_dict` plus
+  `epoch`, `metrics` and `config` (a 911,897,623-byte Kaggle checkpoint, ~870 MB). All live under
+  `checkpoints/` (ignored by Git); `load_model_for_inference` and `checkpoint_model_family`
+  auto-detect which architecture a checkpoint needs.
 - **Hint maps:** `manga_app/imaging.py` provides `strokes_to_hint_image` (normalized brush strokes →
   RGBA map), `hint_channels_from_image` (RGBA map → 4-channel hint tensor) and
-  `colorize_pil(..., hint_map=...)`; `HintUNet` accepts `(x, hint)` and treats a missing hint as
-  zeros, which is exactly the automatic mode.
+  `colorize_pil(..., hint_map=..., tta=...)`; both `HintUNet` and `HintDDColor` accept `(x, hint)`
+  and treat a missing hint as zeros, which is exactly the automatic mode.
 - **Resuming:** set the checkpoint path and call `load_generator()` (supports both the Stage 1
   `model_state_dict` format and the Stage 2 `generator` format).
 - **Luminance-preserved inference:** `preserve_input_luminance()` (notebook) and

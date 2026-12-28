@@ -64,6 +64,7 @@ from manga_app.models import Autoencoder, PatchGANDiscriminator, UNet, count_par
 from manga_app.training import (
     VGGPerceptualLoss,
     backup_checkpoint,
+    checkpoint_model_family,
     checkpoint_uses_hints,
     checkpoints_for_kind,
     evaluate,
@@ -164,6 +165,18 @@ def _choose_checkpoint(kind: str, label: str, key: str):
 
 def _show_checkpoint_selector_missing():
     st.info("Select a valid checkpoint first (or train a model from the 🚀 Train tab).")
+
+
+def _display_model_label(kind: str, path) -> str:
+    """Human-readable model name for a selected checkpoint."""
+    if kind == "autoencoder":
+        return "Autoencoder Baseline"
+    family = checkpoint_model_family(path)
+    if family == "hintddcolor":
+        return "HintDDColor (DDColor-artistic, hint-guided)"
+    if family == "hintunet" or checkpoint_uses_hints(path):
+        return "Pix2Pix (UNet, hint-guided)"
+    return "Pix2Pix (UNet)"
 
 
 # ---------------------------------------------------------------------------
@@ -618,8 +631,8 @@ def _run_training(model_kind: str, cfg: dict) -> None:
 
 st.title("🎨 Manga Colorization Studio")
 st.caption(
-    "Colorize manga pages, train Pix2Pix or the Autoencoder Baseline, evaluate results, and compare both models — "
-    "all from one place without opening the notebooks."
+    "Colorize manga pages with Pix2Pix, HintUNet, HintDDColor (DDColor-artistic) or the Autoencoder Baseline, "
+    "train Pix2Pix or the Autoencoder, evaluate results and compare models — all from one place."
 )
 
 tab_color, tab_train, tab_eval, tab_results = st.tabs(
@@ -633,8 +646,8 @@ with tab_color:
     st.caption(
         "Upload an image (B&W or any image) and choose the checkpoint you want to try. "
         "For crisp manga line art, the final output keeps the input's LAB luminance and takes the model's color channels. "
-        "Hint-guided Pix2Pix checkpoints (auto-detected from the checkpoint) also accept optional painted color hints. "
-        "Evaluation metrics still use raw model outputs."
+        "Hint-guided checkpoints — Pix2Pix HintUNet and HintDDColor (DDColor-artistic) — are auto-detected from the "
+        "checkpoint and also accept optional painted color hints. Evaluation metrics still use raw model outputs."
     )
 
     color_mode = st.radio(
@@ -642,6 +655,7 @@ with tab_color:
         ["Pix2Pix (UNet)", "Autoencoder Baseline", "Compare Both"],
         horizontal=True,
         key="color_mode",
+        help="'Pix2Pix (UNet)' also lists HintUNet and HintDDColor checkpoints; they are detected automatically.",
     )
 
     selected_color_paths: dict[str, Path] = {}
@@ -656,6 +670,19 @@ with tab_color:
             ae_path = _choose_checkpoint("autoencoder", "Autoencoder checkpoint", "color_ckpt_autoencoder")
             if ae_path:
                 selected_color_paths["autoencoder"] = ae_path
+
+    pix_model_label = (
+        _display_model_label("pix2pix", selected_color_paths["pix2pix"])
+        if "pix2pix" in selected_color_paths
+        else ""
+    )
+    color_tta = st.checkbox(
+        "Flip TTA for HintDDColor (slower, slightly better)",
+        value=True,
+        key="color_tta",
+        help="Averages the color prediction with a horizontally flipped pass. Applies only to HintDDColor checkpoints; "
+        "other architectures ignore it.",
+    )
 
     uploaded = st.file_uploader(
         "Upload manga image",
@@ -717,9 +744,9 @@ with tab_color:
                 st.caption(
                     f"Hint strokes painted: **{stroke_count}** — "
                     + (
-                        "Pix2Pix will follow the hints; the Autoencoder ignores them."
+                        f"{pix_model_label} will follow the hints; the Autoencoder ignores them."
                         if color_mode == "Compare Both"
-                        else "Pix2Pix will follow these hints."
+                        else f"{pix_model_label} will follow these hints."
                     )
                 )
             else:
@@ -757,14 +784,15 @@ with tab_color:
                         width="stretch",
                     )
                 labels = {
-                    "pix2pix": "Pix2Pix (UNet, hint-guided)" if pix_uses_hints else "Pix2Pix (UNet)",
+                    "pix2pix": pix_model_label,
                     "autoencoder": "Autoencoder Baseline",
                 }
                 for col, kind in zip(cols[1:], ["pix2pix", "autoencoder"]):
                     model = load_model_for_inference(kind, selected_color_paths[kind], device)
                     kind_hint_map = hint_map if kind == "pix2pix" else None
                     _, output = colorize_pil(
-                        image, model, device, image_size=IMAGE_SIZE, hint_map=kind_hint_map
+                        image, model, device, image_size=IMAGE_SIZE,
+                        hint_map=kind_hint_map, tta=color_tta,
                     )
                     out_path = save_pil(output, APP_INFERENCE_DIR / f"{kind}_{ts}.png")
                     caption = f"{labels[kind]} — {model_summary(model)}"
@@ -786,14 +814,12 @@ with tab_color:
                     st.caption(f"Saved: `{_rel(out_path)}`")
             else:
                 kind = "pix2pix" if color_mode == "Pix2Pix (UNet)" else "autoencoder"
-                if kind == "pix2pix":
-                    label = "Pix2Pix (UNet, hint-guided)" if pix_uses_hints else "Pix2Pix (UNet)"
-                else:
-                    label = "Autoencoder Baseline"
+                label = pix_model_label if kind == "pix2pix" else "Autoencoder Baseline"
                 model = load_model_for_inference(kind, selected_color_paths[kind], device)
                 kind_hint_map = hint_map if kind == "pix2pix" else None
                 input_preview, output = colorize_pil(
-                    image, model, device, image_size=IMAGE_SIZE, hint_map=kind_hint_map
+                    image, model, device, image_size=IMAGE_SIZE,
+                    hint_map=kind_hint_map, tta=color_tta,
                 )
                 out_path = save_pil(output, APP_INFERENCE_DIR / f"{kind}_{ts}.png")
                 st.markdown(f"#### Result — {label}")
@@ -826,7 +852,9 @@ with tab_train:
     st.subheader("🚀 Train a New Model")
     st.caption(
         "Training uses the same architecture and settings as the notebooks. "
-        "Checkpoints are saved to `checkpoints/` and `checkpoints_autoencoder/`."
+        "Checkpoints are saved to `checkpoints/` and `checkpoints_autoencoder/`. "
+        "The strongest model, HintDDColor (fine-tuned DDColor-artistic), is trained on a Kaggle GPU — "
+        "download `manga_colorizer_hintddcolor_best.pt` into `checkpoints/` to use it in the Colorize and Evaluate tabs."
     )
 
     train_model_label = st.radio(
@@ -1025,6 +1053,7 @@ with tab_eval:
         ["Pix2Pix (UNet)", "Autoencoder Baseline", "Compare Both"],
         horizontal=True,
         key="eval_mode",
+        help="'Pix2Pix (UNet)' also lists HintUNet and HintDDColor checkpoints; they are detected automatically.",
     )
 
     eval_paths: dict[str, Path] = {}
@@ -1079,6 +1108,13 @@ with tab_eval:
             "Max eval batches", min_value=1, max_value=1000, value=d_max, step=1
         )
 
+    eval_tta = st.checkbox(
+        "Flip TTA for HintDDColor (slower, slightly better)",
+        value=False,
+        key="eval_tta",
+        help="Applies only to HintDDColor checkpoints; other architectures ignore it.",
+    )
+
     run_eval = st.button(
         "📊 Start Evaluation",
         type="primary",
@@ -1130,7 +1166,9 @@ with tab_eval:
 
                 results: list[dict] = []
                 grids: dict[str, Image.Image] = {}
-                labels = {"pix2pix": "Pix2Pix (UNet)", "autoencoder": "Autoencoder Baseline"}
+                labels = {
+                    kind: _display_model_label(kind, path) for kind, path in eval_paths.items()
+                }
                 batch_progress = st.progress(0.0, text="Batch 0/0")
                 for kind in eval_paths:
                     model = load_model_for_inference(kind, eval_paths[kind], device)
@@ -1151,6 +1189,7 @@ with tab_eval:
                         device,
                         max_batches=int(eval_max_batches),
                         on_batch=on_eval_batch,
+                        tta=eval_tta,
                     )
                     results.append(
                         {
@@ -1208,7 +1247,7 @@ with tab_results:
     if entries:
         table = [
             {
-                "Model": "Autoencoder" if item["kind"] == "autoencoder" else ("Pix2Pix" if item["kind"] == "pix2pix" else "Unknown"),
+                "Model": _display_model_label(item["kind"], item["path"]),
                 "Checkpoint": item["rel_path"],
                 "Size (MB)": round(item["size_mb"], 1),
                 "Modified": item["modified_str"],
@@ -1223,9 +1262,10 @@ with tab_results:
         )
 
     st.caption(
-        "If you have a checkpoint from Kaggle (for example `checkpoints/manga_colorizer_pix2pix_final.pth`), "
-        "download it and place it at the same path here; it will appear in the selection lists. "
-        "Hint-guided checkpoints (for example `checkpoints/manga_colorizer_hint_final.pth`, 7 input channels) "
+        "If you have a checkpoint from Kaggle (for example `checkpoints/manga_colorizer_pix2pix_final.pth` or the "
+        "strongest model `checkpoints/manga_colorizer_hintddcolor_best.pt`, ~870 MB), download it and place it at the "
+        "same path here; it will appear in the selection lists. Hint-guided checkpoints — `HintDDColor` "
+        "(`manga_colorizer_hintddcolor_best.pt`) and `HintUNet` (`manga_colorizer_hint_final.pth`, 7 input channels) — "
         "are detected automatically and unlock the optional color-hint canvas in the Colorize tab."
     )
 
